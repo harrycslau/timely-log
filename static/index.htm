@@ -67,6 +67,22 @@
     .buttons-group button {
       margin-left: 0.5rem;
     }
+    .insertRowBtn {
+      color: #0d6efd;
+      background: transparent;
+      border: none;
+      cursor: pointer;
+      padding: 0.25rem;
+      border-radius: 0.25rem;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      margin-right: 0.35rem;
+    }
+    .insertRowBtn:hover,
+    .insertRowBtn:focus-visible {
+      background-color: #cfe2ff;
+    }
     .deleteRowBtn {
       color: #dc3545;
       cursor: pointer;
@@ -378,15 +394,21 @@
         tdDetail.append(inputDetail);
         tr.append(tdDetail);
 
-        const tdDelete = $('<td class="text-center"></td>');
+        const tdActions = $('<td class="text-center text-nowrap"></td>');
+        const insertBtn = $('<button type="button" class="insertRowBtn" title="Insert record above" aria-label="Insert record above"></button>').html(`
+          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16">
+            <path d="M8 15A7 7 0 1 1 8 1a7 7 0 0 1 0 14m0 1A8 8 0 1 0 8 0a8 8 0 0 0 0 16"/>
+            <path d="M8 4a.5.5 0 0 1 .5.5v3h3a.5.5 0 0 1 0 1h-3v3a.5.5 0 0 1-1 0v-3h-3a.5.5 0 0 1 0-1h3v-3A.5.5 0 0 1 8 4"/>
+          </svg>
+        `);
         const deleteBtn = $('<div class="deleteRowBtn" title="Delete record"></div>').html(`
           <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16">
             <path d="M5.5 5.5A.5.5 0 0 1 6 6v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm2.5 0a.5.5 0 0 1 .5.5v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm3 .5a.5.5 0 0 0-1 0v6a.5.5 0 0 0 1 0V6z"/>
             <path fill-rule="evenodd" d="M14.5 3a1 1 0 0 1-1 1H13v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V4h-.5a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1H6a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1h3.5a1 1 0 0 1 1 1v1zM4.118 4 4 4.059V13a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1V4.059L11.882 4H4.118zM2.5 3V2h11v1h-11z"/>
           </svg>
         `);
-        tdDelete.append(deleteBtn);
-        tr.append(tdDelete);
+        tdActions.append(insertBtn, deleteBtn);
+        tr.append(tdActions);
         $tbody.append(tr);
       });
       loadCategoriesIntoSelect();
@@ -791,6 +813,22 @@
     $('#updateCharts').click(function() {
       loadCharts();
     });
+
+    $('#recordTable').on('click', '.insertRowBtn', function() {
+      const recordId = getRecordId($(this));
+      insertRecordAbove(recordId);
+    });
+
+    function insertRecordAbove(recordId) {
+      return enqueueRowMutation(recordId, {
+        action: 'insertRecordAbove',
+        date: currentDateStr,
+        recordId: recordId
+      }, 'Failed to insert record.').then(function(outcome) {
+        if (outcome === 'ok') { loadRecords(); }
+        return outcome;
+      });
+    }
 
     $('#recordTable').on('click', '.deleteRowBtn', function() {
       const recordId = getRecordId($(this));

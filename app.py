@@ -153,10 +153,18 @@ def _init_db(db_path: Path) -> None:
                 endtime TEXT,
                 category TEXT,
                 subcategory TEXT,
-                detail TEXT
+                detail TEXT,
+                sort_order INTEGER
             )
             """
         )
+        rec_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(records)").fetchall()
+        }
+        if "sort_order" not in rec_cols:
+            conn.execute("ALTER TABLE records ADD COLUMN sort_order INTEGER")
+        conn.execute("UPDATE records SET sort_order = id WHERE sort_order IS NULL")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS categories (
@@ -169,20 +177,31 @@ def _init_db(db_path: Path) -> None:
         )
 
 
+def _next_sort_order(conn: sqlite3.Connection, date_str: str) -> int:
+    row = conn.execute(
+        "SELECT COALESCE(MAX(COALESCE(sort_order, id)), 0) + 1 AS next_ord "
+        "FROM records WHERE date = ?",
+        (date_str,),
+    ).fetchone()
+    return int(row["next_ord"])
+
+
 def _get_records_for_date(conn: sqlite3.Connection, date_str: str) -> list[dict[str, Any]]:
     rows = conn.execute(
         "SELECT id, date, starttime, endtime, category, subcategory, detail "
-        "FROM records WHERE date = ? ORDER BY id ASC",
+        "FROM records WHERE date = ? "
+        "ORDER BY COALESCE(sort_order, id) ASC, id ASC",
         (date_str,),
     ).fetchall()
     return [dict(row) for row in rows]
 
 
 def _insert_default_record(conn: sqlite3.Connection, date_str: str) -> None:
+    sort_order = _next_sort_order(conn, date_str)
     conn.execute(
-        "INSERT INTO records (date, starttime, endtime, category, subcategory, detail) "
-        "VALUES (?, '00:00', '23:59', '', '', '')",
-        (date_str,),
+        "INSERT INTO records (date, starttime, endtime, category, subcategory, detail, sort_order) "
+        "VALUES (?, '00:00', '23:59', '', '', '', ?)",
+        (date_str, sort_order),
     )
 
 
@@ -218,15 +237,48 @@ def _handle_new_record(db_path: Path, now_hhmm_fn: Callable[[], str]) -> Respons
                 return _error(
                     f"Current time ({now}) is earlier than the last record's start time ({last_start})."
                 )
+            sort_order = _next_sort_order(conn, date_str)
             conn.execute(
                 "UPDATE records SET endtime = ? WHERE id = ?",
                 (now, last_record["id"]),
             )
             conn.execute(
-                "INSERT INTO records (date, starttime, endtime, category, subcategory, detail) "
-                "VALUES (?, ?, '23:59', '', '', '')",
-                (date_str, now),
+                "INSERT INTO records (date, starttime, endtime, category, subcategory, detail, sort_order) "
+                "VALUES (?, ?, '23:59', '', '', '', ?)",
+                (date_str, now, sort_order),
             )
+    return _ok()
+
+
+def _handle_insert_record_above(db_path: Path) -> Response:
+    date_str = request.form.get("date", "").strip()
+    record_id = _parse_positive_int(request.form.get("recordId"))
+    if not _is_valid_date(date_str):
+        return _error("Invalid date.")
+    if record_id is None:
+        return _error("Invalid recordId.")
+
+    with _tx(db_path) as conn:
+        target = conn.execute(
+            "SELECT id, starttime, COALESCE(sort_order, id) AS ord "
+            "FROM records WHERE id = ? AND date = ?",
+            (record_id, date_str),
+        ).fetchone()
+        if target is None:
+            return _error("Record not found.")
+
+        target_ord = int(target["ord"])
+        boundary_time = target["starttime"] or "00:00"
+        conn.execute(
+            "UPDATE records SET sort_order = COALESCE(sort_order, id) + 1 "
+            "WHERE date = ? AND COALESCE(sort_order, id) >= ?",
+            (date_str, target_ord),
+        )
+        conn.execute(
+            "INSERT INTO records (date, starttime, endtime, category, subcategory, detail, sort_order) "
+            "VALUES (?, ?, ?, '', '', '', ?)",
+            (date_str, boundary_time, boundary_time, target_ord),
+        )
     return _ok()
 
 
@@ -309,7 +361,8 @@ def _handle_update_time_boundary(db_path: Path) -> Response:
 
     with _tx(db_path) as conn:
         rows = conn.execute(
-            "SELECT id, starttime, endtime FROM records WHERE date = ? ORDER BY id ASC",
+            "SELECT id, starttime, endtime FROM records "
+            "WHERE date = ? ORDER BY COALESCE(sort_order, id) ASC, id ASC",
             (date_str,),
         ).fetchall()
         ids = [row["id"] for row in rows]
@@ -551,6 +604,8 @@ def create_app(
                 return _handle_get_records(resolved_db)
             if action == "newRecord":
                 return _handle_new_record(resolved_db, clock_fn)
+            if action == "insertRecordAbove":
+                return _handle_insert_record_above(resolved_db)
             if action == "updateField":
                 return _handle_update_field(resolved_db)
             if action == "updateCategory":

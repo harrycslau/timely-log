@@ -513,6 +513,10 @@ vm.runInNewContext(appScript, sandbox);
     $('#recordTable .categorySelect').eq(0).val('Life').trigger('change');
     $('#recordTable .subcategorySelect').eq(0).val('Sleep').trigger('change');
     $('#recordTable .detailInput').eq(0).val('Fresh edit').trigger('change');
+  } else if (scenario === 'insert_above_after_delayed_edit') {
+    // Row 0 has a delayed category edit, then immediately insert a new row above Row 0
+    $('#recordTable .categorySelect').eq(0).val('Life').trigger('change');
+    $('#recordTable .insertRowBtn').eq(0).trigger('click');
   }
 
   await new Promise(r => setTimeout(r, 500));
@@ -748,3 +752,30 @@ def test_delayed_get_records_does_not_overwrite_newer_edits(two_row_app):
     assert records[0]["detail"] == "Fresh edit"
     assert records[0]["endtime"] == "11:00"
     assert records[1]["starttime"] == "11:00"
+
+
+def test_insert_above_waits_for_pending_edit_and_renders_above_target_row(seeded_app):
+    today_str, _, flask_app = seeded_app
+    app_script = _extract_inline_app_script()
+
+    result = _run_node_scenario(
+        flask_app, app_script, "insert_above_after_delayed_edit"
+    )
+
+    assert result["alerts"] == []
+    assert [r.split(":")[0] for r in result["requestLog"][:2]] == [
+        "updateCategory",
+        "insertRecordAbove",
+    ]
+    assert len(result["rowsDom"]) == 2
+    assert result["rowsDom"][0]["category"] == ""
+    assert result["rowsDom"][1]["category"] == "Life"
+
+    records = (
+        flask_app.test_client()
+        .post("/api/save", data={"action": "getRecords", "date": today_str})
+        .get_json()["data"]
+    )
+    assert len(records) == 2
+    assert records[0]["category"] == ""
+    assert records[1]["category"] == "Life"

@@ -76,6 +76,7 @@ def test_db_initialized_with_expected_schema_and_wal(app, db_path: Path):
             "category",
             "subcategory",
             "detail",
+            "sort_order",
         ]
 
         cat_cols = [
@@ -442,6 +443,133 @@ def test_update_field_rejects_inverted_time_range_and_allows_repair(client, db_p
         value="01:00",
     )
     assert repaired == {"status": "ok"}
+
+
+def test_legacy_db_without_sort_order_is_upgraded_and_backfilled(tmp_path: Path):
+    legacy_db = tmp_path / "legacy.db"
+    conn = sqlite3.connect(legacy_db)
+    try:
+        conn.execute(
+            """
+            CREATE TABLE records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                date TEXT,
+                starttime TEXT,
+                endtime TEXT,
+                category TEXT,
+                subcategory TEXT,
+                detail TEXT
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE categories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                Category TEXT,
+                Color TEXT,
+                Subcategories TEXT
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO records (date, starttime, endtime, category, subcategory, detail) "
+            "VALUES ('2026-12-01', '00:00', '10:00', 'Work', '', 'First')"
+        )
+        conn.execute(
+            "INSERT INTO records (date, starttime, endtime, category, subcategory, detail) "
+            "VALUES ('2026-12-01', '10:00', '23:59', 'Life', '', 'Second')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    upgraded_app = create_app(db_path=legacy_db)
+    upgraded_app.config["TESTING"] = True
+    c = upgraded_app.test_client()
+
+    recs = post_save(c, action="getRecords", date="2026-12-01")["data"]
+    assert [r["detail"] for r in recs] == ["First", "Second"]
+
+    conn = sqlite3.connect(legacy_db)
+    try:
+        rows = conn.execute("SELECT id, sort_order FROM records ORDER BY id ASC").fetchall()
+        assert rows == [(1, 1), (2, 2)]
+    finally:
+        conn.close()
+
+
+def test_insert_record_above_middle_and_first_rows_and_adjust_boundaries(db_path: Path):
+    clock = {"now": "10:00"}
+    fixed_app = create_app(db_path=str(db_path), now_hhmm_fn=lambda: clock["now"])
+    fixed_app.config["TESTING"] = True
+    c = fixed_app.test_client()
+
+    post_save(c, action="getRecords", date="2026-12-02")
+    post_save(c, action="newRecord", date="2026-12-02")
+    rows = post_save(c, action="getRecords", date="2026-12-02")["data"]
+    row0_id, row1_id = rows[0]["id"], rows[1]["id"]
+    post_save(c, action="updateField", date="2026-12-02", recordId=row0_id, field="detail", value="Morning")
+    post_save(c, action="updateField", date="2026-12-02", recordId=row1_id, field="detail", value="Late")
+
+    # Insert above middle/second row (10:00-23:59) -> new row at 10:00-10:00 above "Late"
+    assert post_save(
+        c, action="insertRecordAbove", date="2026-12-02", recordId=row1_id
+    ) == {"status": "ok"}
+
+    rows = post_save(c, action="getRecords", date="2026-12-02")["data"]
+    assert len(rows) == 3
+    assert [r["detail"] for r in rows] == ["Morning", "", "Late"]
+    inserted_id = rows[1]["id"]
+    assert (rows[1]["starttime"], rows[1]["endtime"]) == ("10:00", "10:00")
+
+    # Adjusting inserted row's starttime to 09:00 updates Morning's endtime (09:00)
+    assert post_save(
+        c,
+        action="updateTimeBoundary",
+        date="2026-12-02",
+        recordId=inserted_id,
+        value="09:00",
+    ) == {"status": "ok"}
+
+    # Adjusting Late's starttime to 11:00 updates inserted row's endtime (11:00)
+    assert post_save(
+        c,
+        action="updateTimeBoundary",
+        date="2026-12-02",
+        recordId=row1_id,
+        value="11:00",
+    ) == {"status": "ok"}
+
+    rows = post_save(c, action="getRecords", date="2026-12-02")["data"]
+    assert [(r["starttime"], r["endtime"], r["detail"]) for r in rows] == [
+        ("00:00", "09:00", "Morning"),
+        ("09:00", "11:00", ""),
+        ("11:00", "23:59", "Late"),
+    ]
+
+    # Insert above the very first row
+    assert post_save(
+        c, action="insertRecordAbove", date="2026-12-02", recordId=row0_id
+    ) == {"status": "ok"}
+    rows = post_save(c, action="getRecords", date="2026-12-02")["data"]
+    assert len(rows) == 4
+    assert [r["detail"] for r in rows] == ["", "Morning", "", "Late"]
+    assert (rows[0]["starttime"], rows[0]["endtime"]) == ("00:00", "00:00")
+
+    # Missing recordId / wrong date returns error
+    assert (
+        post_save(
+            c, action="insertRecordAbove", date="2026-12-02", recordId=999999
+        )["status"]
+        == "error"
+    )
+    assert (
+        post_save(
+            c, action="insertRecordAbove", date="2026-12-03", recordId=row0_id
+        )["status"]
+        == "error"
+    )
 
 
 def test_delete_record_by_id_and_recreates_default_when_last_deleted(db_path: Path):
