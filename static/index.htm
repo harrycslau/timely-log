@@ -209,32 +209,86 @@
   <!-- Add Chart.js -->
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
   <script>
+    const SAVE_URL = 'api/save';
+    const LOAD_URL = 'api/load';
+
     const today = new Date();
     // Generate YYYY-MM-DD using local timezone
-    const todayDateStr = today.getFullYear() + '-' + 
-    String(today.getMonth() + 1).padStart(2, '0') + '-' + 
-    String(today.getDate()).padStart(2, '0');
-    
+    const todayDateStr = today.getFullYear() + '-' +
+      String(today.getMonth() + 1).padStart(2, '0') + '-' +
+      String(today.getDate()).padStart(2, '0');
+
     // Track the currently displayed date
     let currentDateStr = todayDateStr;
     $('#currentDate').text(currentDateStr);
-    
+
     let gCategories = [];
-    
+    const rowQueues = new Map();
+    const rowFailGen = new Map();
+    const datePendingSets = new Map();
+    const dateMutationSeq = new Map();
+    let loadRequestSeq = 0;
+
+    function trackDateMutation(dateStr, promise) {
+      dateMutationSeq.set(dateStr, (dateMutationSeq.get(dateStr) || 0) + 1);
+      if (!datePendingSets.has(dateStr)) {
+        datePendingSets.set(dateStr, new Set());
+      }
+      const pendingSet = datePendingSets.get(dateStr);
+      pendingSet.add(promise);
+      promise.finally(function() {
+        pendingSet.delete(promise);
+        if (pendingSet.size === 0) {
+          datePendingSets.delete(dateStr);
+        }
+      });
+    }
+
+    function buildSubcategoryItem(value) {
+      const $item = $('<div class="subcategory-item"></div>');
+      const $input = $('<input type="text" class="form-control form-control-sm subcategoryInput" placeholder="Subcategory" />').val(value || '');
+      const $delBtn = $('<button type="button" class="btn btn-outline-danger btn-sm deleteSubcategoryBtn">×</button>');
+      $item.append($input, $delBtn);
+      return $item;
+    }
+
+    function buildCategoryItem(cat, idx) {
+      const $item = $('<div class="category-item"></div>');
+      const $main = $('<div class="cat-main"></div>');
+      const $nameInput = $('<input type="text" class="form-control" placeholder="Category Name" />').val(cat ? cat.Category : '');
+      const $colorInput = $('<input type="color" class="form-control form-control-color" />').val(cat && cat.Color ? cat.Color : '#ffffff');
+      const $delBtn = $('<button type="button" class="btn btn-outline-danger btn-sm deleteCategoryBtn">×</button>');
+      if (idx !== undefined) {
+        $nameInput.attr('data-idx', idx);
+        $colorInput.attr('data-idx', idx);
+        $delBtn.attr('data-idx', idx);
+      }
+      $main.append($nameInput, $colorInput, $delBtn);
+
+      const $subList = $('<div class="subcategory-list"></div>');
+      if (cat && cat.Subcategories && cat.Subcategories.trim() !== '') {
+        cat.Subcategories.split('|').forEach(sub => {
+          $subList.append(buildSubcategoryItem(sub));
+        });
+      }
+
+      const $addSubBtn = $('<button type="button" class="btn btn-outline-success btn-sm addSubcategoryBtn">Add Subcategory</button>');
+      $item.append($main, $subList, $addSubBtn);
+      return $item;
+    }
+
     // Load categories from backend
     function loadCategories(callback) {
-      console.log('Loading categories...');
       $.ajax({
-        url: 'save.php',
+        url: SAVE_URL,
         type: 'POST',
         data: { action: 'getCategories' },
         dataType: 'json',
         success: function(res) {
-          console.log('getCategories response:', res);
           if (res.status === 'ok') {
             gCategories = res.data;
             renderCategoriesModal();
-            if (typeof callback === "function") { callback(); }
+            if (typeof callback === 'function') { callback(); }
           } else {
             alert(res.message || 'Failed to load categories.');
           }
@@ -242,115 +296,88 @@
         error: function(err) { console.error('Error in getCategories:', err); }
       });
     }
-    
+
     // Render categories in the modal with nested subcategory lists
     function renderCategoriesModal() {
       const $list = $('#categoryList');
       $list.empty();
       gCategories.forEach((cat, idx) => {
-        let subcategoryHTML = "";
-        if (cat.Subcategories && cat.Subcategories.trim() !== "") {
-          const subs = cat.Subcategories.split("|");
-          subs.forEach(sub => {
-            subcategoryHTML += `
-              <div class="subcategory-item">
-                <input type="text" class="form-control form-control-sm subcategoryInput" value="${sub}" placeholder="Subcategory" />
-                <button class="btn btn-outline-danger btn-sm deleteSubcategoryBtn">×</button>
-              </div>`;
-          });
-        }
-        const item = $(`
-          <div class="category-item">
-            <div class="cat-main">
-              <input type="text" class="form-control" data-idx="${idx}" value="${cat.Category}" placeholder="Category Name" />
-              <input type="color" class="form-control form-control-color" data-idx="${idx}" value="${cat.Color}" />
-              <button class="btn btn-outline-danger btn-sm deleteCategoryBtn" data-idx="${idx}">×</button>
-            </div>
-            <div class="subcategory-list">
-              ${subcategoryHTML}
-            </div>
-            <button class="btn btn-outline-success btn-sm addSubcategoryBtn">Add Subcategory</button>
-          </div>
-        `);
-        $list.append(item);
+        $list.append(buildCategoryItem(cat, idx));
       });
     }
-    
+
     $('#addCategoryBtn').click(function() {
-      const newRow = $(`
-        <div class="category-item">
-          <div class="cat-main">
-            <input type="text" class="form-control" placeholder="Category Name" />
-            <input type="color" class="form-control form-control-color" value="#ffffff" />
-            <button class="btn btn-outline-danger btn-sm deleteCategoryBtn">×</button>
-          </div>
-          <div class="subcategory-list"></div>
-          <button class="btn btn-outline-success btn-sm addSubcategoryBtn">Add Subcategory</button>
-        </div>
-      `);
-      $('#categoryList').append(newRow);
+      $('#categoryList').append(buildCategoryItem(null));
     });
-    
+
     $('#categoryList').on('click', '.deleteCategoryBtn', function() {
       $(this).closest('.category-item').remove();
     });
-    
+
     $('#categoryList').on('click', '.addSubcategoryBtn', function() {
-      const newSubcategory = $(`
-        <div class="subcategory-item">
-          <input type="text" class="form-control form-control-sm subcategoryInput" placeholder="Subcategory" />
-          <button class="btn btn-outline-danger btn-sm deleteSubcategoryBtn">×</button>
-        </div>
-      `);
-      $(this).siblings('.subcategory-list').append(newSubcategory);
+      $(this).siblings('.subcategory-list').append(buildSubcategoryItem(''));
     });
-    
+
     $('#categoryList').on('click', '.deleteSubcategoryBtn', function() {
       $(this).closest('.subcategory-item').remove();
     });
-    
-    function loadRecords() {
-      console.log('Loading records for date:', currentDateStr);
+
+    async function loadRecords() {
+      const targetDate = currentDateStr;
+      const seq = ++loadRequestSeq;
+      const pending = datePendingSets.get(targetDate);
+      if (pending && pending.size > 0) {
+        await Promise.all(Array.from(pending));
+      }
+      if (seq !== loadRequestSeq || targetDate !== currentDateStr) {
+        return;
+      }
+      const mutSeqAtFetch = dateMutationSeq.get(targetDate) || 0;
       $.ajax({
-        url: 'save.php',
+        url: SAVE_URL,
         type: 'POST',
-        data: { action: 'getRecords', date: currentDateStr },
+        data: { action: 'getRecords', date: targetDate },
         dataType: 'json',
         success: function(res) {
-          console.log('getRecords response:', res);
+          if (seq !== loadRequestSeq || targetDate !== currentDateStr) {
+            return;
+          }
+          if ((dateMutationSeq.get(targetDate) || 0) !== mutSeqAtFetch) {
+            loadRecords();
+            return;
+          }
           if (res.status === 'ok') { renderTable(res.data); }
           else { alert(res.message || 'Failed to load records.'); }
         },
         error: function(err) { console.error('Error in getRecords:', err); }
       });
     }
-    
-    // Render table rows with stable data-row attribute for consistent indexing.
+
+    // Render table rows keyed by persistent SQLite record ID.
     function renderTable(records) {
       const $tbody = $('#recordTable tbody');
       $tbody.empty();
-      records.forEach(function(record, i) {
-        const tr = $(`<tr data-row="${i}"></tr>`);
-        // Start time cell becomes clickable.
+      records.forEach(function(record) {
+        const tr = $('<tr></tr>').attr('data-record-id', record.id);
         tr.append($("<td class='startTimeCell'></td>").text(record.starttime));
-        // Category cell with select.
+
         const tdCategory = $('<td></td>');
         const selectCategory = $('<select class="form-select form-select-sm categorySelect"></select>');
         selectCategory.attr('data-selected-category', record.category);
         tdCategory.append(selectCategory);
         tr.append(tdCategory);
-        // Subcategory cell with select.
+
         const tdSubcategory = $('<td></td>');
         const selectSubcategory = $('<select class="form-select form-select-sm subcategorySelect"></select>');
         selectSubcategory.attr('data-selected-subcategory', record.subcategory);
         tdSubcategory.append(selectSubcategory);
         tr.append(tdSubcategory);
-        // Detail cell with input.
+
         const tdDetail = $('<td></td>');
         const inputDetail = $('<input type="text" class="form-control form-control-sm detailInput" />').val(record.detail);
         tdDetail.append(inputDetail);
         tr.append(tdDetail);
-        // Add delete button cell
+
         const tdDelete = $('<td class="text-center"></td>');
         const deleteBtn = $('<div class="deleteRowBtn" title="Delete record"></div>').html(`
           <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16">
@@ -364,221 +391,234 @@
       });
       loadCategoriesIntoSelect();
     }
-    
-    // Helper: get stable row index from data-row attribute.
-    function getRowIndex($element) {
-      return parseInt($element.closest('tr').data('row'));
+
+    function getRecordId($element) {
+      return parseInt($element.closest('tr').attr('data-record-id'), 10);
     }
-    
+
     function loadCategoriesIntoSelect() {
       $('.categorySelect').each(function() {
         const $sel = $(this);
         const originalValue = $sel.attr('data-selected-category');
         $sel.empty();
         gCategories.forEach(cat => {
-          const option = $(`<option value="${cat.Category}">${cat.Category}</option>`);
+          const option = $('<option></option>').val(cat.Category).text(cat.Category);
           $sel.append(option);
         });
-        if (originalValue) { $sel.val(originalValue); } else { $sel.val(""); }
+        if (originalValue) { $sel.val(originalValue); } else { $sel.val(''); }
         updateSubcategorySelect($sel);
       });
     }
+
     function updateSubcategorySelect($categorySelect) {
       const categoryVal = $categorySelect.val();
       const $subcategorySelect = $categorySelect.closest('tr').find('.subcategorySelect');
       const originalSubcategory = $subcategorySelect.attr('data-selected-subcategory');
       $subcategorySelect.empty();
       const cat = gCategories.find(c => c.Category === categoryVal);
-      if (cat && cat.Subcategories && cat.Subcategories.trim() !== "") {
-        const subs = cat.Subcategories.split("|");
+      if (cat && cat.Subcategories && cat.Subcategories.trim() !== '') {
+        const subs = cat.Subcategories.split('|');
         subs.forEach(sub => {
-          const option = $(`<option value="${sub}">${sub}</option>`);
+          const option = $('<option></option>').val(sub).text(sub);
           $subcategorySelect.append(option);
         });
         $subcategorySelect.prop('disabled', false);
         if (originalSubcategory) { $subcategorySelect.val(originalSubcategory); }
-        else { $subcategorySelect.val(""); }
+        else { $subcategorySelect.val(''); }
       } else {
         $subcategorySelect.append('<option value="">(none)</option>');
         $subcategorySelect.prop('disabled', true);
-        $subcategorySelect.val("");
-        saveFieldChange(getRowIndex($categorySelect), 'subcategory', "");
+        $subcategorySelect.val('');
       }
     }
-    
+
     $('#recordTable').on('change', '.categorySelect', function() {
-      const rowIndex = getRowIndex($(this));
+      const recordId = getRecordId($(this));
       const newValue = $(this).val();
-      saveFieldChange(rowIndex, 'category', newValue);
+      $(this).closest('tr').find('.subcategorySelect').removeAttr('data-selected-subcategory');
       updateSubcategorySelect($(this));
+      saveCategoryChange(recordId, newValue, '');
     });
-    
+
     $('#recordTable').on('change', '.subcategorySelect', function() {
-      const rowIndex = getRowIndex($(this));
+      const recordId = getRecordId($(this));
       const newValue = $(this).val();
-      saveFieldChange(rowIndex, 'subcategory', newValue);
+      saveFieldChange(recordId, 'subcategory', newValue);
     });
-    
+
     $('#recordTable').on('change', '.detailInput', function() {
-      const rowIndex = getRowIndex($(this));
+      const recordId = getRecordId($(this));
       const newValue = $(this).val();
-      saveFieldChange(rowIndex, 'detail', newValue);
+      saveFieldChange(recordId, 'detail', newValue);
     });
-    
+
     // Make the start time cell clickable for showing a timepicker.
     $('#recordTable').on('click', '.startTimeCell', function() {
-      if ($(this).find('input').length > 0) return;
-      
-      const currentText = $(this).text().trim();
+      const $cell = $(this);
+      if ($cell.find('input').length > 0) return;
+
+      const currentText = $cell.text().trim();
+      const recordId = getRecordId($cell);
       const $input = $('<input type="text" class="form-control form-control-sm timepickerInput" />').val(currentText);
-      $(this).empty().append($input);
-      
-      // Initialize Flatpickr timepicker
+      $cell.empty().append($input);
+
+      let committed = false;
+      function commitTime(value) {
+        if (committed) return;
+        committed = true;
+        const trimmed = (value || '').trim();
+        if (!trimmed || trimmed === currentText) {
+          $cell.text(currentText);
+          return;
+        }
+        updateTimeBoundary(recordId, trimmed);
+      }
+
       const fpInstance = flatpickr($input[0], {
         enableTime: true,
         noCalendar: true,
-        dateFormat: "H:i",
+        dateFormat: 'H:i',
         time_24hr: true,
         defaultDate: currentText,
         onClose: function(selectedDates, dateStr) {
-          const rowIndex = getRowIndex($input);
-          updateTimeValue(rowIndex, dateStr);
+          commitTime(dateStr || $input.val());
         }
       });
-      
-      // Open the timepicker immediately
+
       fpInstance.open();
-      
-      // When the user clicks outside, save the value
+
       $input.on('blur', function() {
-        const rowIndex = getRowIndex($(this));
-        const newValue = $(this).val().trim();
-        updateTimeValue(rowIndex, newValue);
+        // Fallback if blurred without Flatpickr triggering onClose
+        setTimeout(function() {
+          if (!committed && !fpInstance.isOpen) {
+            commitTime($input.val());
+          }
+        }, 0);
       });
     });
-    
-    // Function to update time value in the database
-    async function updateTimeValue(rowIndex, newValue) {
-      try {
-        // First update the current row's starttime
-        const startTimeResponse = await $.ajax({
-          url: 'save.php',
-          type: 'POST',
-          data: {
-            action: 'updateField',
-            date: currentDateStr,
-            rowIndex: rowIndex,
-            field: 'starttime',
-            value: newValue
-          },
-          dataType: 'json'
-        });
-        
-        // Then update the previous row's endtime if it exists
-        if (rowIndex > 0) {
-          const endTimeResponse = await $.ajax({
-            url: 'save.php',
-            type: 'POST',
-            data: {
-              action: 'updateField',
-              date: currentDateStr,
-              rowIndex: rowIndex - 1,
-              field: 'endtime',
-              value: newValue
-            },
-            dataType: 'json'
-          });
-        }
-        
-        // Reload records to refresh the view
-        loadRecords();
-      } catch (error) {
-        console.error('Error updating time:', error);
-        alert('Failed to update time. Please try again.');
-      }
-    }
-    
-    function saveFieldChange(rowIndex, fieldName, fieldValue) {
-      console.log('Saving change:', rowIndex, fieldName, fieldValue);
-      $.ajax({
-        url: 'save.php',
-        type: 'POST',
-        data: {
-          action: 'updateField',
-          date: currentDateStr,
-          rowIndex: rowIndex,
-          field: fieldName,
-          value: fieldValue
-        },
-        dataType: 'json',
-        success: function(res) {
-          console.log('updateField response:', res);
-          if (res.status !== 'ok') { alert(res.message || 'Update failed.'); }
-        },
-        error: function(err) { console.error('Error in updateField:', err); }
+
+    // Update start time and previous row's end time in a single atomic transaction.
+    function updateTimeBoundary(recordId, newValue) {
+      return enqueueRowMutation(recordId, {
+        action: 'updateTimeBoundary',
+        date: currentDateStr,
+        recordId: recordId,
+        value: newValue
+      }, 'Failed to update time.').then(function(outcome) {
+        if (outcome === 'ok' && currentDateStr) { loadRecords(); }
+        return outcome;
       });
     }
-    
+
+    function sendRecordMutation(recordId, payload, failureMessage) {
+      return new Promise(function(resolve) {
+        $.ajax({
+          url: SAVE_URL,
+          type: 'POST',
+          data: payload,
+          dataType: 'json',
+          success: function(res) {
+            if (res && res.status === 'ok') {
+              resolve('ok');
+            } else {
+              rowFailGen.set(recordId, (rowFailGen.get(recordId) || 0) + 1);
+              alert((res && res.message) || failureMessage);
+              resolve('failed');
+            }
+          },
+          error: function(err) {
+            console.error('Error in ' + payload.action + ':', err);
+            rowFailGen.set(recordId, (rowFailGen.get(recordId) || 0) + 1);
+            alert(failureMessage + ' Restoring saved data.');
+            resolve('failed');
+          }
+        });
+      });
+    }
+
+    function enqueueRowMutation(recordId, payload, failureMessage) {
+      const failGenAtEnqueue = rowFailGen.get(recordId) || 0;
+      const prev = rowQueues.get(recordId) || Promise.resolve();
+      const next = prev.then(function() {
+        if ((rowFailGen.get(recordId) || 0) !== failGenAtEnqueue) {
+          return 'skipped';
+        }
+        return sendRecordMutation(recordId, payload, failureMessage);
+      });
+      // Keep the per-row chain alive across table refreshes and failures.
+      rowQueues.set(recordId, next.then(function() {}, function() {}));
+      trackDateMutation(payload.date, next);
+      next.then(function(outcome) {
+        if (outcome === 'failed' && payload.date === currentDateStr) {
+          loadRecords();
+        }
+      });
+      return next;
+    }
+
+    function saveCategoryChange(recordId, categoryValue, subcategoryValue) {
+      return enqueueRowMutation(recordId, {
+        action: 'updateCategory',
+        date: currentDateStr,
+        recordId: recordId,
+        category: categoryValue,
+        subcategory: subcategoryValue
+      }, 'Failed to update category.');
+    }
+
+    function saveFieldChange(recordId, fieldName, fieldValue) {
+      return enqueueRowMutation(recordId, {
+        action: 'updateField',
+        date: currentDateStr,
+        recordId: recordId,
+        field: fieldName,
+        value: fieldValue
+      }, 'Failed to update ' + fieldName + '.');
+    }
+
     $('#btnNewTime').click(function() {
-      console.log('New record button pressed.');
       $.ajax({
-        url: 'save.php',
+        url: SAVE_URL,
         type: 'POST',
         data: { action: 'newRecord', date: currentDateStr },
         dataType: 'json',
         success: function(res) {
-          console.log('newRecord response:', res);
           if (res.status === 'ok') { loadRecords(); }
           else { alert(res.message || 'Failed to add record.'); }
         },
         error: function(err) { console.error('Error in newRecord:', err); }
       });
     });
-    
+
     // Date navigation functions
     function changeDate(daysToAdd) {
-      // Parse the current date
       const [year, month, day] = currentDateStr.split('-').map(Number);
       const currentDate = new Date(year, month - 1, day);
-      
-      // Add/subtract days
       currentDate.setDate(currentDate.getDate() + daysToAdd);
-      
-      // Format the new date as YYYY-MM-DD
-      currentDateStr = currentDate.getFullYear() + '-' + 
-        String(currentDate.getMonth() + 1).padStart(2, '0') + '-' + 
+
+      currentDateStr = currentDate.getFullYear() + '-' +
+        String(currentDate.getMonth() + 1).padStart(2, '0') + '-' +
         String(currentDate.getDate()).padStart(2, '0');
-      
-      // Update the displayed date and load records for the new date
+
       $('#currentDate').text(currentDateStr);
       loadRecords();
     }
-    
-    // Previous date button click handler
-    $('#btnPrevDate').click(function() {
-      changeDate(-1);
-    });
-    
-    // Next date button click handler
-    $('#btnNextDate').click(function() {
-      changeDate(1);
-    });
-    
+
+    $('#btnPrevDate').click(function() { changeDate(-1); });
+    $('#btnNextDate').click(function() { changeDate(1); });
+
     $('#saveCategoriesBtn').click(function() {
       const newCats = [];
       $('#categoryList .category-item').each(function() {
-        // Fix class names to match the rendered elements
         const name = $(this).find('.form-control:not(.form-control-color)').val();
         const color = $(this).find('.form-control-color').val();
-        let subcategoryArr = [];
+        const subcategoryArr = [];
         $(this).find('.subcategoryInput').each(function() {
           const sub = $(this).val();
           if (sub.trim()) { subcategoryArr.push(sub.trim()); }
         });
-        const subcategoriesStr = subcategoryArr.join("|");
-        
-        console.log('Processing category:', { name, color, subcategoriesStr }); // Debug logging
-        
+        const subcategoriesStr = subcategoryArr.join('|');
+
         if (name && name.trim()) {
           newCats.push({
             Category: name.trim(),
@@ -587,16 +627,14 @@
           });
         }
       });
-  
-      console.log('Saving categories:', newCats); // Debug logging
-      
+
       if (newCats.length === 0) {
         alert('Please add at least one category with a name');
         return;
       }
-  
+
       $.ajax({
-        url: 'save.php',
+        url: SAVE_URL,
         type: 'POST',
         data: {
           action: 'saveCategories',
@@ -604,7 +642,6 @@
         },
         dataType: 'json',
         success: function(res) {
-          console.log('saveCategories response:', res);
           if (res.status === 'ok') {
             gCategories = newCats;
             $('#settingsModal').modal('hide');
@@ -622,41 +659,35 @@
         }
       });
     });
-  
-    // Update the modal event handlers to use Bootstrap's events
+
     $('#settingsModal').on('show.bs.modal', function() {
       loadCategories();
     });
-  
-    $('#settingsModal').on('hide.bs.modal', function() {
-      // Optional: Add any cleanup code here
-    });
-  
-    // Settings button click handler
+
     $('#settingsButton').click(function() {
       $('#settingsModal').modal('show');
     });
-    
+
     // Summary functionality
     let pieChartInstance = null;
     let barChartInstance = null;
-    
-    // Set default dates for summary
+
     function setDefaultDates() {
       const yesterday = new Date();
       yesterday.setDate(yesterday.getDate() - 1);
-      const yesterdayStr = yesterday.toISOString().split('T')[0];
+      const yesterdayStr = yesterday.getFullYear() + '-' +
+        String(yesterday.getMonth() + 1).padStart(2, '0') + '-' +
+        String(yesterday.getDate()).padStart(2, '0');
       document.getElementById('startDate').value = yesterdayStr;
       document.getElementById('endDate').value = yesterdayStr;
     }
-    
-    // Load chart data
+
     function loadCharts() {
       const startDate = document.getElementById('startDate').value;
       const endDate = document.getElementById('endDate').value;
-      
+
       $.ajax({
-        url: 'load.php',
+        url: LOAD_URL,
         type: 'POST',
         data: {
           action: 'getSummary',
@@ -677,14 +708,11 @@
         }
       });
     }
-    
-    // Update charts with data
+
     function updateCharts(data) {
-      // Destroy existing charts if they exist
       if (pieChartInstance) pieChartInstance.destroy();
       if (barChartInstance) barChartInstance.destroy();
-      
-      // Create new pie chart
+
       pieChartInstance = new Chart(document.getElementById('pieChart'), {
         type: 'pie',
         data: {
@@ -705,8 +733,7 @@
           }
         }
       });
-      
-      // Create new bar chart with increased height
+
       barChartInstance = new Chart(document.getElementById('barChart'), {
         type: 'bar',
         data: {
@@ -722,7 +749,7 @@
           maintainAspectRatio: false,
           scales: {
             x: { stacked: true },
-            y: { 
+            y: {
               stacked: true,
               beginAtZero: true,
               title: {
@@ -736,7 +763,7 @@
               display: true,
               position: 'bottom',
               labels: {
-                padding: 20 // Add more padding to legend labels
+                padding: 20
               }
             },
             title: {
@@ -751,56 +778,38 @@
         }
       });
     }
-    
-    // Summary modal event handlers
+
     $('#summaryModal').on('show.bs.modal', function() {
       setDefaultDates();
       loadCharts();
     });
-    
-    // Summary button click handler
+
     $('#summaryButton').click(function() {
       $('#summaryModal').modal('show');
     });
-    
-    // Update charts button click handler
+
     $('#updateCharts').click(function() {
       loadCharts();
     });
-    
+
     $('#recordTable').on('click', '.deleteRowBtn', function() {
-      const rowIndex = getRowIndex($(this));
+      const recordId = getRecordId($(this));
       if (confirm('Are you sure you want to delete this record?')) {
-        deleteRecord(rowIndex);
+        deleteRecord(recordId);
       }
     });
-    
-    function deleteRecord(rowIndex) {
-      console.log('Deleting record:', rowIndex);
-      $.ajax({
-        url: 'save.php',
-        type: 'POST',
-        data: {
-          action: 'deleteRecord',
-          date: currentDateStr,
-          rowIndex: rowIndex
-        },
-        dataType: 'json',
-        success: function(res) {
-          console.log('deleteRecord response:', res);
-          if (res.status === 'ok') {
-            loadRecords(); // Reload records after deletion
-          } else {
-            alert(res.message || 'Failed to delete record.');
-          }
-        },
-        error: function(err) {
-          console.error('Error in deleteRecord:', err);
-          alert('Failed to delete record. Please try again.');
-        }
+
+    function deleteRecord(recordId) {
+      return enqueueRowMutation(recordId, {
+        action: 'deleteRecord',
+        date: currentDateStr,
+        recordId: recordId
+      }, 'Failed to delete record.').then(function(outcome) {
+        if (outcome === 'ok') { loadRecords(); }
+        return outcome;
       });
     }
-    
+
     $(document).ready(function() {
       loadCategories(function() { loadRecords(); });
     });
