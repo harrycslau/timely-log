@@ -10,7 +10,8 @@ import sqlite3
 from collections import defaultdict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -24,19 +25,25 @@ DEFAULT_DB_PATH = BASE_DIR / "data" / "app.db"
 HELSINKI_TZ = ZoneInfo("Europe/Helsinki")
 
 TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+END_TIME_RE = re.compile(r"^(?:(?:[01]\d|2[0-3]):[0-5]\d|24:00)$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 HEX_COLOR_RE = re.compile(r"^#?(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{3})$")
 
 ALLOWED_UPDATE_FIELDS = frozenset(
     {"starttime", "endtime", "category", "subcategory", "detail"}
 )
+GEM_BY_DURATION = {10: 1, 25: 2, 40: 3}
 FALLBACK_COLOR = "#cccccc"
 
 logger = logging.getLogger(__name__)
 
 
-def _default_now_hhmm() -> str:
-    return datetime.now(HELSINKI_TZ).strftime("%H:%M")
+def _default_now_dt() -> datetime:
+    return datetime.now(HELSINKI_TZ)
+
+
+def _minutes_to_hhmm(minutes: int) -> str:
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
 
 
 def _is_valid_date(value: str) -> bool:
@@ -49,8 +56,9 @@ def _is_valid_date(value: str) -> bool:
         return False
 
 
-def _is_valid_time(value: str) -> bool:
-    return bool(TIME_RE.match(value))
+def _is_valid_time(value: str, allow_end_of_day: bool = False) -> bool:
+    pattern = END_TIME_RE if allow_end_of_day else TIME_RE
+    return bool(pattern.match(value))
 
 
 def _parse_positive_int(raw: str | None) -> int | None:
@@ -60,8 +68,8 @@ def _parse_positive_int(raw: str | None) -> int | None:
     return val if val > 0 else None
 
 
-def _time_to_minutes(hhmm: str) -> int | None:
-    if not _is_valid_time(hhmm):
+def _time_to_minutes(hhmm: str, allow_end_of_day: bool = False) -> int | None:
+    if not _is_valid_time(hhmm, allow_end_of_day=allow_end_of_day):
         return None
     hours, minutes = hhmm.split(":")
     return int(hours) * 60 + int(minutes)
@@ -70,7 +78,7 @@ def _time_to_minutes(hhmm: str) -> int | None:
 def _calculate_hours(starttime: str, endtime: str) -> float:
     """Compute wall-clock duration in hours; clamp invalid/inverted times to 0.0."""
     start_min = _time_to_minutes(starttime)
-    end_min = _time_to_minutes(endtime)
+    end_min = _time_to_minutes(endtime, allow_end_of_day=True)
     if start_min is None or end_min is None:
         logger.warning("Unparseable record time range: %r -> %r", starttime, endtime)
         return 0.0
@@ -154,7 +162,10 @@ def _init_db(db_path: Path) -> None:
                 category TEXT,
                 subcategory TEXT,
                 detail TEXT,
-                sort_order INTEGER
+                sort_order INTEGER,
+                gem INTEGER NOT NULL DEFAULT 0,
+                is_finalized INTEGER NOT NULL DEFAULT 0,
+                is_active INTEGER NOT NULL DEFAULT 0
             )
             """
         )
@@ -164,7 +175,20 @@ def _init_db(db_path: Path) -> None:
         }
         if "sort_order" not in rec_cols:
             conn.execute("ALTER TABLE records ADD COLUMN sort_order INTEGER")
+        if "gem" not in rec_cols:
+            conn.execute("ALTER TABLE records ADD COLUMN gem INTEGER NOT NULL DEFAULT 0")
+        if "is_finalized" not in rec_cols:
+            conn.execute(
+                "ALTER TABLE records ADD COLUMN is_finalized INTEGER NOT NULL DEFAULT 0"
+            )
+        if "is_active" not in rec_cols:
+            conn.execute(
+                "ALTER TABLE records ADD COLUMN is_active INTEGER NOT NULL DEFAULT 0"
+            )
         conn.execute("UPDATE records SET sort_order = id WHERE sort_order IS NULL")
+        conn.execute("UPDATE records SET gem = 0 WHERE gem IS NULL")
+        conn.execute("UPDATE records SET is_finalized = 0 WHERE is_finalized IS NULL")
+        conn.execute("UPDATE records SET is_active = 0 WHERE is_active IS NULL")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS categories (
@@ -188,7 +212,8 @@ def _next_sort_order(conn: sqlite3.Connection, date_str: str) -> int:
 
 def _get_records_for_date(conn: sqlite3.Connection, date_str: str) -> list[dict[str, Any]]:
     rows = conn.execute(
-        "SELECT id, date, starttime, endtime, category, subcategory, detail "
+        "SELECT id, date, starttime, endtime, category, subcategory, detail, "
+        "COALESCE(gem, 0) AS gem "
         "FROM records WHERE date = ? "
         "ORDER BY COALESCE(sort_order, id) ASC, id ASC",
         (date_str,),
@@ -199,8 +224,8 @@ def _get_records_for_date(conn: sqlite3.Connection, date_str: str) -> list[dict[
 def _insert_default_record(conn: sqlite3.Connection, date_str: str) -> None:
     sort_order = _next_sort_order(conn, date_str)
     conn.execute(
-        "INSERT INTO records (date, starttime, endtime, category, subcategory, detail, sort_order) "
-        "VALUES (?, '00:00', '23:59', '', '', '', ?)",
+        "INSERT INTO records (date, starttime, endtime, category, subcategory, detail, sort_order, gem, is_finalized) "
+        "VALUES (?, '00:00', '23:59', '', '', '', ?, 0, 0)",
         (date_str, sort_order),
     )
 
@@ -217,6 +242,45 @@ def _handle_get_records(db_path: Path) -> Response:
     return _ok(records)
 
 
+def _close_or_validate_tail_record(
+    conn: sqlite3.Connection, date_str: str, now: str, now_min: int
+) -> str | None:
+    """Close an open tail record at `now`, or validate after a finalized session.
+
+    Returns an error message string if `now` precedes the tail boundary, else None.
+    """
+    rows = conn.execute(
+        "SELECT id, starttime, endtime, COALESCE(is_finalized, 0) AS is_finalized "
+        "FROM records WHERE date = ? "
+        "ORDER BY COALESCE(sort_order, id) ASC, id ASC",
+        (date_str,),
+    ).fetchall()
+    if not rows:
+        return None
+
+    last_record = rows[-1]
+    if last_record["is_finalized"]:
+        last_end = last_record["endtime"] or ""
+        last_end_min = _time_to_minutes(last_end, allow_end_of_day=True)
+        if last_end_min is not None and now_min < last_end_min:
+            return (
+                f"Current time ({now}) is earlier than the last record's end time ({last_end})."
+            )
+        return None
+
+    last_start = last_record["starttime"] or ""
+    last_start_min = _time_to_minutes(last_start)
+    if last_start_min is not None and now_min < last_start_min:
+        return (
+            f"Current time ({now}) is earlier than the last record's start time ({last_start})."
+        )
+    conn.execute(
+        "UPDATE records SET endtime = ?, is_active = 0 WHERE id = ?",
+        (now, last_record["id"]),
+    )
+    return None
+
+
 def _handle_new_record(db_path: Path, now_hhmm_fn: Callable[[], str]) -> Response:
     date_str = request.form.get("date", "").strip()
     if not _is_valid_date(date_str):
@@ -230,24 +294,404 @@ def _handle_new_record(db_path: Path, now_hhmm_fn: Callable[[], str]) -> Respons
         if not records:
             _insert_default_record(conn, date_str)
         else:
-            last_record = records[-1]
-            last_start = last_record["starttime"] or ""
-            last_start_min = _time_to_minutes(last_start)
-            if last_start_min is not None and now_min < last_start_min:
-                return _error(
-                    f"Current time ({now}) is earlier than the last record's start time ({last_start})."
-                )
+            err = _close_or_validate_tail_record(conn, date_str, now, now_min)
+            if err is not None:
+                return _error(err)
             sort_order = _next_sort_order(conn, date_str)
             conn.execute(
-                "UPDATE records SET endtime = ? WHERE id = ?",
-                (now, last_record["id"]),
-            )
-            conn.execute(
-                "INSERT INTO records (date, starttime, endtime, category, subcategory, detail, sort_order) "
-                "VALUES (?, ?, '23:59', '', '', '', ?)",
+                "INSERT INTO records (date, starttime, endtime, category, subcategory, detail, sort_order, gem, is_finalized) "
+                "VALUES (?, ?, '23:59', '', '', '', ?, 0, 0)",
                 (date_str, now, sort_order),
             )
     return _ok()
+
+
+def _handle_start_focused_session(
+    db_path: Path, now_dt_fn: Callable[[], tuple[str, str, bool]]
+) -> Response:
+    date_str = request.form.get("date", "").strip()
+    category = request.form.get("category", "").strip()
+    subcategory = request.form.get("subcategory", "").strip()
+    detail = request.form.get("detail", "")
+    duration_raw = _parse_positive_int(request.form.get("durationMinutes"))
+
+    if not _is_valid_date(date_str):
+        return _error("Invalid date.")
+    if duration_raw not in GEM_BY_DURATION:
+        return _error("Invalid durationMinutes.")
+    if not category:
+        return _error("Category is required.")
+
+    now_date, now, _ = now_dt_fn()
+    if date_str != now_date:
+        return _error("Focused sessions can only be started on today's date.")
+    now_min = _time_to_minutes(now)
+    if now_min is None:
+        return _error("Invalid current time.")
+
+    with _tx(db_path) as conn:
+        err = _close_or_validate_tail_record(conn, date_str, now, now_min)
+        if err is not None:
+            return _error(err)
+        sort_order = _next_sort_order(conn, date_str)
+        cur = conn.execute(
+            "INSERT INTO records "
+            "(date, starttime, endtime, category, subcategory, detail, sort_order, gem, is_finalized, is_active) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 1)",
+            (date_str, now, now, category, subcategory, detail, sort_order),
+        )
+        new_id = cur.lastrowid
+    return _ok({"recordId": new_id, "starttime": now})
+
+
+def _is_blank_placeholder(row: dict[str, Any]) -> bool:
+    return (
+        row["starttime"] == "00:00"
+        and row["endtime"] == "23:59"
+        and not row["category"]
+        and not row["subcategory"]
+        and not row["detail"]
+        and int(row.get("gem") or 0) == 0
+        and not int(row.get("is_finalized") or 0)
+        and not int(row.get("is_active") or 0)
+    )
+
+
+def _find_overlapping_records(
+    conn: sqlite3.Connection, cont_date: str, cont_end_min: int
+) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT id, date, starttime, endtime, category, subcategory, detail, "
+        "COALESCE(gem, 0) AS gem, COALESCE(is_finalized, 0) AS is_finalized, "
+        "COALESCE(is_active, 0) AS is_active, COALESCE(sort_order, id) AS ord "
+        "FROM records WHERE date = ? "
+        "ORDER BY COALESCE(sort_order, id) ASC, id ASC",
+        (cont_date,),
+    ).fetchall()
+    if len(rows) == 1 and _is_blank_placeholder(dict(rows[0])):
+        return []
+
+    overlaps: list[dict[str, Any]] = []
+    for r in rows:
+        s_min = _time_to_minutes(r["starttime"] or "")
+        e_min = _time_to_minutes(r["endtime"] or "", allow_end_of_day=True)
+        if s_min is None or e_min is None or e_min <= s_min:
+            continue
+        if s_min < cont_end_min and e_min > 0:
+            ov_start = max(0, s_min)
+            ov_end = min(cont_end_min, e_min)
+            overlaps.append(
+                {
+                    "id": int(r["id"]),
+                    "date": cont_date,
+                    "starttime": r["starttime"],
+                    "endtime": r["endtime"],
+                    "overlapStart": _minutes_to_hhmm(ov_start),
+                    "overlapEnd": _minutes_to_hhmm(ov_end),
+                    "startMin": s_min,
+                    "endMin": e_min,
+                    "ord": int(r["ord"]),
+                    "category": r["category"] or "",
+                    "subcategory": r["subcategory"] or "",
+                    "detail": r["detail"] or "",
+                }
+            )
+    return overlaps
+
+
+def _subtract_intervals(
+    base: tuple[int, int], cutouts: list[tuple[int, int]]
+) -> list[tuple[int, int]]:
+    """Return sub-intervals of `base` not covered by any interval in `cutouts`."""
+    result: list[tuple[int, int]] = []
+    cursor = base[0]
+    for c_start, c_end in sorted(cutouts):
+        if c_end <= cursor:
+            continue
+        if c_start >= base[1]:
+            break
+        if c_start > cursor:
+            result.append((cursor, min(c_start, base[1])))
+        cursor = max(cursor, c_end)
+    if cursor < base[1]:
+        result.append((cursor, base[1]))
+    return result
+
+
+def _resequence_date_records(conn: sqlite3.Connection, cont_date: str) -> None:
+    rows = conn.execute(
+        "SELECT id, starttime, COALESCE(sort_order, id) AS ord "
+        "FROM records WHERE date = ? "
+        "ORDER BY COALESCE(sort_order, id) ASC, id ASC",
+        (cont_date,),
+    ).fetchall()
+    decorated = []
+    for r in rows:
+        s_min = _time_to_minutes(r["starttime"] or "")
+        decorated.append((s_min if s_min is not None else 0, int(r["ord"]), int(r["id"])))
+    decorated.sort()
+    for idx, (_, _, rec_id) in enumerate(decorated, start=1):
+        conn.execute("UPDATE records SET sort_order = ? WHERE id = ?", (idx, rec_id))
+
+
+def _insert_overnight_continuation(
+    conn: sqlite3.Connection,
+    cont_date: str,
+    endtime: str,
+    category: str,
+    subcategory: str,
+    detail: str,
+    conflict_owner: str | None = None,
+) -> list[dict[str, Any]]:
+    """Insert finalized gem=0 continuation row(s) on cont_date, resolving overlaps."""
+    cont_end_min = _time_to_minutes(endtime, allow_end_of_day=True)
+    if cont_end_min is None or cont_end_min <= 0:
+        return []
+
+    overlaps = _find_overlapping_records(conn, cont_date, cont_end_min)
+    if overlaps and conflict_owner == "existing":
+        free_segments = _subtract_intervals(
+            (0, cont_end_min),
+            [(ov["startMin"], ov["endMin"]) for ov in overlaps],
+        )
+        created: list[dict[str, Any]] = []
+        for seg_start, seg_end in free_segments:
+            s_hhmm = _minutes_to_hhmm(seg_start)
+            e_hhmm = _minutes_to_hhmm(seg_end)
+            cur = conn.execute(
+                "INSERT INTO records "
+                "(date, starttime, endtime, category, subcategory, detail, sort_order, gem, is_finalized, is_active) "
+                "VALUES (?, ?, ?, ?, ?, ?, 0, 0, 1, 0)",
+                (cont_date, s_hhmm, e_hhmm, category, subcategory, detail),
+            )
+            created.append(
+                {
+                    "recordId": int(cur.lastrowid),
+                    "date": cont_date,
+                    "starttime": s_hhmm,
+                    "endtime": e_hhmm,
+                }
+            )
+        if created:
+            _resequence_date_records(conn, cont_date)
+        return created
+
+    if overlaps and conflict_owner == "focused":
+        cont_end_hhmm = _minutes_to_hhmm(cont_end_min)
+        for ov in overlaps:
+            if ov["endMin"] <= cont_end_min:
+                conn.execute("DELETE FROM records WHERE id = ?", (ov["id"],))
+            else:
+                conn.execute(
+                    "UPDATE records SET starttime = ? WHERE id = ?",
+                    (cont_end_hhmm, ov["id"]),
+                )
+
+    existing = _get_records_for_date(conn, cont_date)
+    if (
+        len(existing) == 1
+        and existing[0]["starttime"] == "00:00"
+        and existing[0]["endtime"] == "23:59"
+        and not existing[0]["category"]
+        and not existing[0]["subcategory"]
+        and not existing[0]["detail"]
+    ):
+        placeholder_id = existing[0]["id"]
+        conn.execute(
+            "UPDATE records SET sort_order = COALESCE(sort_order, id) + 1 WHERE id = ?",
+            (placeholder_id,),
+        )
+        if endtime != "24:00":
+            conn.execute(
+                "UPDATE records SET starttime = ? WHERE id = ?",
+                (endtime, placeholder_id),
+            )
+        sort_order = 1
+    else:
+        conn.execute(
+            "UPDATE records SET sort_order = COALESCE(sort_order, id) + 1 "
+            "WHERE date = ?",
+            (cont_date,),
+        )
+        sort_order = 1
+
+    cur = conn.execute(
+        "INSERT INTO records "
+        "(date, starttime, endtime, category, subcategory, detail, sort_order, gem, is_finalized, is_active) "
+        "VALUES (?, '00:00', ?, ?, ?, ?, ?, 0, 1, 0)",
+        (cont_date, endtime, category, subcategory, detail, sort_order),
+    )
+    return [
+        {
+            "recordId": int(cur.lastrowid),
+            "date": cont_date,
+            "starttime": "00:00",
+            "endtime": endtime,
+        }
+    ]
+
+
+def _handle_finish_focused_session(
+    db_path: Path, now_dt_fn: Callable[[], tuple[str, str, bool]]
+) -> Response:
+    date_str = request.form.get("date", "").strip()
+    record_id = _parse_positive_int(request.form.get("recordId"))
+    duration_raw = _parse_positive_int(request.form.get("durationMinutes"))
+    earned_raw = request.form.get("earned", "0").strip().lower()
+    conflict_owner = request.form.get("conflictOwner", "").strip() or None
+    confirmed_version = request.form.get("conflictVersion", "")
+    locked_finish_date = request.form.get("finishDate", "").strip()
+    locked_finish_time = request.form.get("finishTime", "").strip()
+
+    if not _is_valid_date(date_str):
+        return _error("Invalid date.")
+    if record_id is None:
+        return _error("Invalid recordId.")
+    if duration_raw not in GEM_BY_DURATION:
+        return _error("Invalid durationMinutes.")
+    if earned_raw not in {"0", "1", "true", "false"}:
+        return _error("Invalid earned flag.")
+    if conflict_owner is not None and conflict_owner not in {"focused", "existing"}:
+        return _error("Invalid conflictOwner.")
+
+    earned = earned_raw in {"1", "true"}
+    gem_value = GEM_BY_DURATION[duration_raw] if earned else 0
+
+    if conflict_owner is not None:
+        if not _is_valid_date(locked_finish_date) or not _is_valid_time(locked_finish_time):
+            return _error("Invalid locked finish timestamp.")
+        if locked_finish_date < date_str:
+            return _error("finishDate cannot precede session start date.")
+        now_date, now_hhmm, has_explicit_date = locked_finish_date, locked_finish_time, True
+    else:
+        now_date, now_hhmm, has_explicit_date = now_dt_fn()
+
+    now_min = _time_to_minutes(now_hhmm)
+    if now_min is None:
+        return _error("Invalid current time.")
+
+    with _tx(db_path) as conn:
+        row = conn.execute(
+            "SELECT id, starttime, endtime, category, subcategory, detail, "
+            "COALESCE(gem, 0) AS gem, COALESCE(is_finalized, 0) AS is_finalized "
+            "FROM records WHERE id = ? AND date = ?",
+            (record_id, date_str),
+        ).fetchone()
+        if row is None:
+            return _error("Record not found.")
+        if row["is_finalized"]:
+            return _ok(
+                {"recordId": record_id, "endtime": row["endtime"], "gem": row["gem"]}
+            )
+
+        start_hhmm = row["starttime"] or "00:00"
+        start_min = _time_to_minutes(start_hhmm)
+
+        if has_explicit_date:
+            crossed_midnight = now_date > date_str
+            finish_date = now_date if crossed_midnight else date_str
+        else:
+            crossed_midnight = start_min is not None and now_min < start_min
+            finish_date = (
+                (datetime.strptime(date_str, "%Y-%m-%d") + timedelta(days=1)).strftime(
+                    "%Y-%m-%d"
+                )
+                if crossed_midnight
+                else date_str
+            )
+
+        if not crossed_midnight:
+            finish_hhmm = now_hhmm
+            if start_min is not None and now_min < start_min:
+                finish_hhmm = start_hhmm
+            conn.execute(
+                "UPDATE records SET endtime = ?, gem = ?, is_finalized = 1, is_active = 0 "
+                "WHERE id = ? AND date = ?",
+                (finish_hhmm, gem_value, record_id, date_str),
+            )
+            return _ok({"recordId": record_id, "endtime": finish_hhmm, "gem": gem_value})
+
+        # Build continuation spans across midnight and check for overlaps first.
+        spans: list[tuple[str, str, int]] = []
+        cursor_dt = datetime.strptime(date_str, "%Y-%m-%d") + timedelta(days=1)
+        end_dt = datetime.strptime(finish_date, "%Y-%m-%d")
+        while cursor_dt <= end_dt:
+            cont_date = cursor_dt.strftime("%Y-%m-%d")
+            is_last_day = cursor_dt == end_dt
+            cont_end = now_hhmm if is_last_day else "24:00"
+            cont_end_min = _time_to_minutes(cont_end, allow_end_of_day=True)
+            if cont_end_min is not None and cont_end_min > 0:
+                spans.append((cont_date, cont_end, cont_end_min))
+            cursor_dt += timedelta(days=1)
+
+        all_overlaps = [
+            {
+                "id": ov["id"],
+                "date": ov["date"],
+                "starttime": ov["starttime"],
+                "endtime": ov["endtime"],
+                "overlapStart": ov["overlapStart"],
+                "overlapEnd": ov["overlapEnd"],
+                "category": ov["category"],
+                "subcategory": ov["subcategory"],
+                "detail": ov["detail"],
+            }
+            for cont_date, _, cont_end_min in spans
+            for ov in _find_overlapping_records(conn, cont_date, cont_end_min)
+        ]
+        if all_overlaps:
+            snapshot = [record_id, date_str, finish_date, now_hhmm, duration_raw, earned, all_overlaps]
+            conflict_version = sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
+            if conflict_owner is None or confirmed_version != conflict_version:
+                return jsonify(
+                    {
+                        "status": "conflict",
+                        "message": "Overnight continuation overlaps existing entries.",
+                        "data": {
+                            "recordId": record_id,
+                            "date": date_str,
+                            "durationMinutes": duration_raw,
+                            "earned": earned,
+                            "finishDate": finish_date,
+                            "finishTime": now_hhmm,
+                            "conflictVersion": conflict_version,
+                            "category": row["category"] or "",
+                            "subcategory": row["subcategory"] or "",
+                            "detail": row["detail"] or "",
+                            "overlaps": all_overlaps,
+                        },
+                    }
+                )
+
+        # No unresolved conflicts: commit starting row and all continuations atomically.
+        conn.execute(
+            "UPDATE records SET endtime = '24:00', gem = ?, is_finalized = 1, is_active = 0 "
+            "WHERE id = ? AND date = ?",
+            (gem_value, record_id, date_str),
+        )
+
+        continuations: list[dict[str, Any]] = []
+        for cont_date, cont_end, _ in spans:
+            continuations.extend(
+                _insert_overnight_continuation(
+                    conn,
+                    cont_date,
+                    cont_end,
+                    row["category"] or "",
+                    row["subcategory"] or "",
+                    row["detail"] or "",
+                    conflict_owner=conflict_owner,
+                )
+            )
+
+    return _ok(
+        {
+            "recordId": record_id,
+            "endtime": "24:00",
+            "gem": gem_value,
+            "continuations": continuations,
+        }
+    )
 
 
 def _handle_insert_record_above(db_path: Path) -> Response:
@@ -296,7 +740,7 @@ def _handle_update_field(db_path: Path) -> Response:
         return _error("Invalid field.")
     if field in {"starttime", "endtime"}:
         value = value.strip()
-        if not _is_valid_time(value):
+        if not _is_valid_time(value, allow_end_of_day=(field == "endtime")):
             return _error("Invalid time format.")
 
     with _tx(db_path) as conn:
@@ -310,7 +754,7 @@ def _handle_update_field(db_path: Path) -> Response:
             new_start = value if field == "starttime" else (row["starttime"] or "")
             new_end = value if field == "endtime" else (row["endtime"] or "")
             s_min = _time_to_minutes(new_start)
-            e_min = _time_to_minutes(new_end)
+            e_min = _time_to_minutes(new_end, allow_end_of_day=True)
             if s_min is not None and e_min is not None and s_min > e_min:
                 return _error(
                     f"Invalid time range: start time ({new_start}) cannot be after end time ({new_end})."
@@ -371,7 +815,7 @@ def _handle_update_time_boundary(db_path: Path) -> Response:
 
         idx = ids.index(record_id)
         curr_end = rows[idx]["endtime"] or ""
-        curr_end_min = _time_to_minutes(curr_end)
+        curr_end_min = _time_to_minutes(curr_end, allow_end_of_day=True)
         if curr_end_min is not None and new_min > curr_end_min:
             return _error(
                 f"Start time ({value}) cannot be after end time ({curr_end})."
@@ -547,7 +991,9 @@ def _handle_get_summary(db_path: Path) -> Response:
     conn = _connect(db_path)
     try:
         records = conn.execute(
-            "SELECT * FROM records WHERE date >= ? AND date <= ? ORDER BY date, starttime",
+            "SELECT * FROM records "
+            "WHERE date >= ? AND date <= ? AND COALESCE(is_active, 0) = 0 "
+            "ORDER BY date, starttime",
             (start_date, end_date),
         ).fetchall()
         categories = conn.execute(
@@ -562,12 +1008,33 @@ def _handle_get_summary(db_path: Path) -> Response:
 def create_app(
     db_path: str | Path | None = None,
     now_hhmm_fn: Callable[[], str] | None = None,
+    now_dt_fn: Callable[[], datetime] | None = None,
 ) -> Flask:
     """Create and configure the Timely-Log Flask application."""
     resolved_db = Path(
         db_path or os.environ.get("TIMELYLOG_DB_PATH") or DEFAULT_DB_PATH
     )
-    clock_fn = now_hhmm_fn or _default_now_hhmm
+    if now_dt_fn is not None:
+        clock_fn = lambda: now_dt_fn().strftime("%H:%M")  # noqa: E731
+        dt_clock_fn = lambda: (  # noqa: E731
+            now_dt_fn().strftime("%Y-%m-%d"),
+            now_dt_fn().strftime("%H:%M"),
+            True,
+        )
+    elif now_hhmm_fn is not None:
+        clock_fn = now_hhmm_fn
+        dt_clock_fn = lambda: (  # noqa: E731
+            _default_now_dt().strftime("%Y-%m-%d"),
+            now_hhmm_fn(),
+            False,
+        )
+    else:
+        clock_fn = lambda: _default_now_dt().strftime("%H:%M")  # noqa: E731
+        dt_clock_fn = lambda: (  # noqa: E731
+            _default_now_dt().strftime("%Y-%m-%d"),
+            _default_now_dt().strftime("%H:%M"),
+            True,
+        )
 
     _init_db(resolved_db)
 
@@ -604,6 +1071,10 @@ def create_app(
                 return _handle_get_records(resolved_db)
             if action == "newRecord":
                 return _handle_new_record(resolved_db, clock_fn)
+            if action == "startFocusedSession":
+                return _handle_start_focused_session(resolved_db, dt_clock_fn)
+            if action == "finishFocusedSession":
+                return _handle_finish_focused_session(resolved_db, dt_clock_fn)
             if action == "insertRecordAbove":
                 return _handle_insert_record_above(resolved_db)
             if action == "updateField":

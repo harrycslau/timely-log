@@ -10,8 +10,189 @@
   <!-- Add Flatpickr CSS -->
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/flatpickr/dist/flatpickr.min.css">
   <style>
+    :root {
+      --gem-green: #45DD52;
+      --gem-blue: #1747B0;
+      --gem-plum: #A4266A;
+    }
+    [hidden] { display: none !important; }
     body { font-family: system-ui, sans-serif; }
-    .startTimeCell { cursor: pointer; }
+    .startTimeCell {
+      cursor: pointer;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+    .startTimeCell .gem {
+      width: 13px;
+      height: 13px;
+      margin: 0 0 0 4px;
+    }
+    .date-nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      margin-bottom: 1rem;
+    }
+    .date-nav h1 {
+      font-size: clamp(1.25rem, 4.5vw, 2rem);
+      margin: 0;
+    }
+    .date-nav-btn {
+      min-width: 44px;
+      min-height: 44px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .log-actions {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px;
+      margin-bottom: 1rem;
+    }
+    .log-action-btn {
+      width: 100%;
+      height: 100%;
+      min-height: 44px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      white-space: nowrap;
+      padding: 0.5rem 6px;
+      font-weight: 500;
+    }
+    .gem-pick-btn {
+      border: 1px solid #c9cdd2;
+      border-radius: 0.375rem;
+      background: #fff;
+      color: #212529;
+      cursor: pointer;
+    }
+    .gem-pick-btn:hover:not(:disabled) {
+      background-color: #f1f3f5;
+    }
+    .gem-pick-btn:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+      background-color: #e9ecef;
+    }
+    .gem-pick-btn:focus-visible {
+      outline: 2px solid currentColor;
+      outline-offset: 2px;
+    }
+    .green { --gem-fill: var(--gem-green); --gem-edge: #187C31; }
+    .blue { --gem-fill: var(--gem-blue); --gem-edge: #123587; }
+    .plum { --gem-fill: var(--gem-plum); --gem-edge: #78194A; }
+    .gem {
+      display: inline-block;
+      vertical-align: middle;
+      width: 15px;
+      height: 15px;
+      margin-inline-end: 5px;
+      background: var(--gem-edge);
+      clip-path: polygon(20% 5%, 80% 5%, 99% 38%, 50% 98%, 1% 38%);
+      flex-shrink: 0;
+    }
+    .gem::after {
+      content: "";
+      display: block;
+      width: 100%;
+      height: 100%;
+      clip-path: polygon(24% 13%, 76% 13%, 88% 38%, 50% 84%, 12% 38%);
+      background: linear-gradient(155deg, #ffffff35 0 36%, transparent 36%), var(--gem-fill);
+    }
+    #gemSetupModal .form-select,
+    #gemSetupModal .form-control,
+    #gemSetupModal .btn {
+      min-height: 44px;
+      font-size: 16px;
+    }
+    .timer-screen {
+      position: fixed;
+      inset: 0;
+      z-index: 2000;
+      display: grid;
+      background: #0B0B0B;
+      color: #F5F5F5;
+    }
+    .timer-face {
+      display: grid;
+      align-content: center;
+      justify-items: center;
+      gap: 12px;
+      width: 100%;
+      height: 100%;
+      border: 0;
+      border-radius: 0;
+      background: transparent;
+      color: #F5F5F5;
+      cursor: pointer;
+    }
+    .timer-face:focus-visible {
+      outline: 2px solid #F5F5F5;
+      outline-offset: -4px;
+    }
+    .timer-clock {
+      font-size: clamp(52px, 12vw, 108px);
+      font-weight: 500;
+      line-height: 1;
+      font-variant-numeric: tabular-nums;
+      color: #F5F5F5;
+    }
+    .timer-hint {
+      color: #A8A8A8;
+      font-size: 1rem;
+    }
+    .stop-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 2010;
+      display: grid;
+      align-items: center;
+      justify-items: center;
+      padding: 12px;
+      background: rgba(0, 0, 0, 0.45);
+    }
+    .stop-dialog {
+      box-sizing: border-box;
+      width: min(100%, 390px);
+      padding: 20px;
+      border-radius: 10px;
+      background: #202020;
+      color: #F5F5F5;
+      box-shadow: 0 10px 32px rgba(0, 0, 0, 0.35);
+    }
+    .stop-dialog h3 {
+      margin: 0 0 6px;
+      font-size: 19px;
+      font-weight: 600;
+    }
+    .stop-dialog p {
+      margin: 0 0 16px;
+      color: #C6C6C6;
+    }
+    .stop-dialog-actions {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+    .stop-dialog button {
+      min-height: 44px;
+      padding: 8px 12px;
+      border-radius: 6px;
+      border: 1px solid #868686;
+      background: transparent;
+      color: #F5F5F5;
+      cursor: pointer;
+    }
+    .stop-dialog .stop-keep-going {
+      color: #151515;
+      background: #F5F5F5;
+      border-color: #F5F5F5;
+      font-weight: 500;
+    }
     /* Modal styles */
     .modal-overlay {
       position: fixed; top: 0; left: 0; right: 0; bottom: 0;
@@ -38,6 +219,11 @@
       .container { padding: 10px; }
       th, td { font-size: 0.9rem; }
       .category-item > .cat-main { flex-wrap: wrap; }
+    }
+    @media (max-width: 400px) {
+      .log-actions { gap: 4px; }
+      .log-action-btn { font-size: 0.75rem; padding: 0.25rem 2px; }
+      .gem-pick-btn .gem { width: 12px; height: 12px; margin-inline-end: 3px; }
     }
     /* Add style for the time picker */
     .flatpickr-input {
@@ -98,28 +284,27 @@
   </style>
 </head>
 <body class="bg-light">
-  <div class="container py-4">
-    <h1 class="text-center mb-4">Timely Log — <span id="currentDate"></span></h1>
-    
-    <!-- Date navigation and "New Time" buttons -->
-    <div class="row mb-3 g-0">
-      <div class="col-2">
-        <button id="btnPrevDate" class="btn btn-primary h-100 w-100 rounded-1 d-flex align-items-center justify-content-center">
-          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16">
-            <path fill-rule="evenodd" d="M11.354 1.646a.5.5 0 0 1 0 .708L5.707 8l5.647 5.646a.5.5 0 0 1-.708.708l-6-6a.5.5 0 0 1 0-.708l6-6a.5.5 0 0 1 .708 0z"/>
-          </svg>
-        </button>
-      </div>
-      <div class="col-8 px-2">
-        <button id="btnNewTime" class="btn btn-success btn-lg w-100 h-100">New Time</button>
-      </div>
-      <div class="col-2">
-        <button id="btnNextDate" class="btn btn-primary h-100 w-100 rounded-1 d-flex align-items-center justify-content-center">
-          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16">
-            <path fill-rule="evenodd" d="M4.646 1.646a.5.5 0 0 1 .708 0l6 6a.5.5 0 0 1 0 .708l-6 6a.5.5 0 0 1-.708-.708L10.293 8 4.646 2.354a.5.5 0 0 1 0-.708z"/>
-          </svg>
-        </button>
-      </div>
+  <div id="logScreen" class="container py-4">
+    <div class="date-nav">
+      <button id="btnPrevDate" type="button" class="btn btn-primary date-nav-btn" aria-label="Previous day">
+        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16" aria-hidden="true">
+          <path fill-rule="evenodd" d="M11.354 1.646a.5.5 0 0 1 0 .708L5.707 8l5.647 5.646a.5.5 0 0 1-.708.708l-6-6a.5.5 0 0 1 0-.708l6-6a.5.5 0 0 1 .708 0z"/>
+        </svg>
+      </button>
+      <h1 class="text-center">Timely Log — <span id="currentDate"></span></h1>
+      <button id="btnNextDate" type="button" class="btn btn-primary date-nav-btn" aria-label="Next day">
+        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16" aria-hidden="true">
+          <path fill-rule="evenodd" d="M4.646 1.646a.5.5 0 0 1 .708 0l6 6a.5.5 0 0 1 0 .708l-6 6a.5.5 0 0 1-.708-.708L10.293 8 4.646 2.354a.5.5 0 0 1 0-.708z"/>
+        </svg>
+      </button>
+    </div>
+
+    <!-- "New Time" and focused-session gem buttons -->
+    <div class="log-actions" role="group" aria-label="Time logging actions">
+      <button id="btnNewTime" type="button" class="btn btn-success log-action-btn">New Time</button>
+      <button type="button" data-minutes="10" class="gem-pick-btn log-action-btn green" aria-label="Start a 10-minute focused session"><span class="gem" aria-hidden="true"></span>10m</button>
+      <button type="button" data-minutes="25" class="gem-pick-btn log-action-btn blue" aria-label="Start a 25-minute focused session"><span class="gem" aria-hidden="true"></span>25m</button>
+      <button type="button" data-minutes="40" class="gem-pick-btn log-action-btn plum" aria-label="Start a 40-minute focused session"><span class="gem" aria-hidden="true"></span>40m</button>
     </div>
     
     <!-- Table -->
@@ -154,6 +339,76 @@
         <path d="M9.796 1.343c-.527-1.79-3.065-1.79-3.592 0l-.094.319a.873.873 0 0 1-1.255.52l-.292-.16c-1.64-.892-3.433.902-2.54 2.541l.159.292a.873.873 0 0 1-.52 1.255l-.319.094c-1.79.527-1.79 3.065 0 3.592l.319.094a.873.873 0 0 1 .52 1.255l-.16.292c-.892 1.64.901 3.434 2.541 2.54l.292-.159a.873.873 0 0 1 1.255.52l.094.319c.527 1.79 3.065 1.79 3.592 0l.094-.319a.873.873 0 0 1 1.255-.52l.292.16c1.64.893 3.434-.902 2.54-2.541l-.159-.292a.873.873 0 0 1 .52-1.255l.319-.094c1.79-.527 1.79-3.065 0-3.592l-.319-.094a.873.873 0 0 1-.52-1.255l.16-.292c.893-1.64-.902-3.433-2.541-2.54l-.292.159a.873.873 0 0 1-1.255-.52l-.094-.319zm-2.633.283c.246-.835 1.428-.835 1.674 0l.094.319a1.873 1.873 0 0 0 2.693 1.115l.291-.16c.764-.415 1.6.42 1.184 1.185l-.159.292a1.873 1.873 0 0 0 1.116 2.692l.318.094c.835.246.835 1.428 0 1.674l-.319.094a1.873 1.873 0 0 0-1.115 2.693l.16.291c.415.764-.42 1.6-1.185 1.184l-.291-.159a1.873 1.873 0 0 0-2.693 1.116l-.094.318c-.246.835-1.428.835-1.674 0l-.094-.319a1.873 1.873 0 0 0-2.692-1.115l-.292.16c-.764.415-1.6-.42-1.184-1.185l.159-.291A1.873 1.873 0 0 0 1.945 8.93l-.319-.094c-.835-.246-.835-1.428 0-1.674l.319-.094A1.873 1.873 0 0 0 3.06 4.377l-.16-.292c-.415-.764.42-1.6 1.185-1.184l.292.159a1.873 1.873 0 0 0 2.692-1.115l.094-.319z"/>
       </svg>
     </button>
+  </div>
+
+  <!-- Focused Session Setup Modal -->
+  <div class="modal fade" id="gemSetupModal" tabindex="-1" aria-labelledby="gemSetupTitle">
+    <div class="modal-dialog modal-dialog-centered">
+      <form id="gemSetupForm" class="modal-content">
+        <div class="modal-header">
+          <h5 class="modal-title d-flex align-items-center" id="gemSetupTitle">
+            <span id="gemSetupIcon" class="gem green" aria-hidden="true"></span>
+            <span id="gemSetupDuration">10-minute focused session</span>
+          </h5>
+          <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+        </div>
+        <div class="modal-body">
+          <div class="mb-3">
+            <label for="gemCategorySelect" class="form-label">Category</label>
+            <select id="gemCategorySelect" class="form-select" required>
+              <option value="">Choose a category</option>
+            </select>
+          </div>
+          <div class="mb-3">
+            <label for="gemSubcategorySelect" class="form-label">Subcategory</label>
+            <select id="gemSubcategorySelect" class="form-select" disabled>
+              <option value="">Choose a subcategory</option>
+            </select>
+          </div>
+          <div>
+            <label for="gemDetailsInput" class="form-label">Details <span class="text-muted fw-normal">(optional)</span></label>
+            <input type="text" id="gemDetailsInput" name="details" class="form-control">
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" id="gemSetupCancel" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancel</button>
+          <button type="submit" id="gemSetupStart" class="btn btn-dark">Start</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Full-Viewport Focus Timer Screen -->
+  <section id="timerScreen" class="timer-screen" aria-label="Session timer" hidden>
+    <button type="button" id="timerFace" class="timer-face" aria-label="Open stop confirmation">
+      <span id="timerClock" class="timer-clock">25:00</span>
+      <span id="timerHint" class="timer-hint">Tap anywhere to stop</span>
+    </button>
+  </section>
+
+  <!-- Early Stop Confirmation Overlay -->
+  <div id="stopConfirmOverlay" class="stop-overlay" hidden>
+    <div class="stop-dialog" role="alertdialog" aria-modal="true" aria-labelledby="gemStopTitle" aria-describedby="gemStopDescription">
+      <h3 id="gemStopTitle">Stop the counter?</h3>
+      <p id="gemStopDescription">Elapsed time will be logged without a gem.</p>
+      <div class="stop-dialog-actions">
+        <button type="button" id="btnKeepGoing" class="stop-keep-going">No, keep going</button>
+        <button type="button" id="btnConfirmStop" class="stop-confirm">Yes, stop</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Overnight Overlap Resolution Overlay -->
+  <div id="conflictResolveOverlay" class="stop-overlay" hidden>
+    <div class="stop-dialog" role="alertdialog" aria-modal="true" aria-labelledby="gemConflictTitle" aria-describedby="gemConflictDescription">
+      <h3 id="gemConflictTitle">Overlapping entry after midnight</h3>
+      <p id="gemConflictDescription">Choose which entry should keep the overlapping time. Non-overlapping time on both entries is preserved.</p>
+      <ul id="conflictOverlapList" class="small ps-3 mb-3"></ul>
+      <div class="stop-dialog-actions">
+        <button type="button" id="btnKeepExistingConflict">Keep existing entry</button>
+        <button type="button" id="btnUseFocusedConflict" class="stop-keep-going">Use focused session</button>
+      </div>
+    </div>
   </div>
 
   <!-- Settings Modal -->
@@ -228,15 +483,33 @@
     const SAVE_URL = 'api/save';
     const LOAD_URL = 'api/load';
 
-    const today = new Date();
-    // Generate YYYY-MM-DD using local timezone
-    const todayDateStr = today.getFullYear() + '-' +
-      String(today.getMonth() + 1).padStart(2, '0') + '-' +
-      String(today.getDate()).padStart(2, '0');
+    function getHelsinkiTodayStr() {
+      try {
+        if (typeof Intl !== 'undefined' && Intl.DateTimeFormat) {
+          return new Intl.DateTimeFormat('en-CA', {
+            timeZone: 'Europe/Helsinki',
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit'
+          }).format(new Date());
+        }
+      } catch (err) {
+        // Fallback to local date if Intl timezone formatting is unavailable
+      }
+      const now = new Date();
+      return now.getFullYear() + '-' +
+        String(now.getMonth() + 1).padStart(2, '0') + '-' +
+        String(now.getDate()).padStart(2, '0');
+    }
 
     // Track the currently displayed date
-    let currentDateStr = todayDateStr;
+    let currentDateStr = getHelsinkiTodayStr();
     $('#currentDate').text(currentDateStr);
+
+    function syncGemButtonsForDate() {
+      const isToday = currentDateStr === getHelsinkiTodayStr();
+      $('.gem-pick-btn').prop('disabled', !isToday);
+    }
 
     let gCategories = [];
     const rowQueues = new Map();
@@ -369,13 +642,42 @@
       });
     }
 
+    const GEM_TIERS = {
+      10: { id: 1, cls: 'green', minutes: 10 },
+      25: { id: 2, cls: 'blue', minutes: 25 },
+      40: { id: 3, cls: 'plum', minutes: 40 }
+    };
+    const GEM_BY_ID = {
+      1: GEM_TIERS[10],
+      2: GEM_TIERS[25],
+      3: GEM_TIERS[40]
+    };
+
+    // Render start time text with an optional earned gem icon beside it.
+    function renderStartTimeCell($cell, starttime, gemValue) {
+      $cell.empty();
+      $cell.append($('<span class="startTimeText"></span>').text(starttime));
+      const gemInfo = GEM_BY_ID[gemValue];
+      if (gemInfo) {
+        const $gem = $('<span class="gem" role="img"></span>')
+          .addClass(gemInfo.cls)
+          .attr('aria-label', gemInfo.minutes + '-minute gem earned');
+        $cell.append(' ', $gem);
+      }
+    }
+
     // Render table rows keyed by persistent SQLite record ID.
     function renderTable(records) {
       const $tbody = $('#recordTable tbody');
       $tbody.empty();
       records.forEach(function(record) {
-        const tr = $('<tr></tr>').attr('data-record-id', record.id);
-        tr.append($("<td class='startTimeCell'></td>").text(record.starttime));
+        const gemVal = parseInt(record.gem || 0, 10) || 0;
+        const tr = $('<tr></tr>')
+          .attr('data-record-id', record.id)
+          .attr('data-gem', gemVal);
+        const $startCell = $("<td class='startTimeCell'></td>");
+        renderStartTimeCell($startCell, record.starttime, gemVal);
+        tr.append($startCell);
 
         const tdCategory = $('<td></td>');
         const selectCategory = $('<select class="form-select form-select-sm categorySelect"></select>');
@@ -479,7 +781,8 @@
       const $cell = $(this);
       if ($cell.find('input').length > 0) return;
 
-      const currentText = $cell.text().trim();
+      const currentText = $cell.find('.startTimeText').text().trim() || $cell.text().trim();
+      const gemVal = parseInt($cell.closest('tr').attr('data-gem') || '0', 10) || 0;
       const recordId = getRecordId($cell);
       const $input = $('<input type="text" class="form-control form-control-sm timepickerInput" />').val(currentText);
       $cell.empty().append($input);
@@ -490,7 +793,7 @@
         committed = true;
         const trimmed = (value || '').trim();
         if (!trimmed || trimmed === currentText) {
-          $cell.text(currentText);
+          renderStartTimeCell($cell, currentText, gemVal);
           return;
         }
         updateTimeBoundary(recordId, trimmed);
@@ -623,6 +926,7 @@
         String(currentDate.getDate()).padStart(2, '0');
 
       $('#currentDate').text(currentDateStr);
+      syncGemButtonsForDate();
       loadRecords();
     }
 
@@ -848,7 +1152,430 @@
       });
     }
 
+    // Focused session setup & full-viewport timer
+    const ACTIVE_SESSION_STORAGE_KEY = 'timelylog.activeFocusedSession';
+    let setupOpener = null;
+    let selectedGemMinutes = 25;
+    let activeSession = null;
+    let pendingConflict = null;
+    let isStartingSession = false;
+
+    function saveActiveSession(session, conflict = null) {
+      try {
+        localStorage.setItem(ACTIVE_SESSION_STORAGE_KEY, JSON.stringify({
+          recordId: session.recordId,
+          date: session.date,
+          durationMinutes: session.durationMinutes,
+          startMs: session.startMs,
+          deadlineMs: session.deadlineMs,
+          conflict: conflict
+        }));
+      } catch (err) {
+        console.error('Failed to persist active session:', err);
+      }
+    }
+
+    function loadSavedSession() {
+      try {
+        const raw = localStorage.getItem(ACTIVE_SESSION_STORAGE_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (
+          !parsed ||
+          !parsed.recordId ||
+          !parsed.date ||
+          !GEM_TIERS[parsed.durationMinutes] ||
+          typeof parsed.startMs !== 'number'
+        ) {
+          return null;
+        }
+        const deadlineMs = typeof parsed.deadlineMs === 'number'
+          ? parsed.deadlineMs
+          : parsed.startMs + parsed.durationMinutes * 60000;
+        return {
+          recordId: parsed.recordId,
+          date: parsed.date,
+          durationMinutes: parsed.durationMinutes,
+          startMs: parsed.startMs,
+          deadlineMs: deadlineMs,
+          conflict: parsed.conflict
+        };
+      } catch (err) {
+        return null;
+      }
+    }
+
+    function clearSavedSession() {
+      try {
+        localStorage.removeItem(ACTIVE_SESSION_STORAGE_KEY);
+      } catch (err) {
+        console.error('Failed to clear active session:', err);
+      }
+    }
+
+    function populateGemCategorySelect() {
+      const $cat = $('#gemCategorySelect');
+      $cat.empty();
+      $cat.append($('<option value="">Choose a category</option>'));
+      gCategories.forEach(function(cat) {
+        $cat.append($('<option></option>').val(cat.Category).text(cat.Category));
+      });
+      updateGemSubcategories();
+    }
+
+    function updateGemSubcategories() {
+      const selectedCat = $('#gemCategorySelect').val();
+      const $sub = $('#gemSubcategorySelect');
+      $sub.empty();
+      $sub.append($('<option value="">Choose a subcategory</option>'));
+      const cat = gCategories.find(c => c.Category === selectedCat);
+      if (cat && cat.Subcategories && cat.Subcategories.trim() !== '') {
+        cat.Subcategories.split('|').forEach(function(sub) {
+          const trimmed = sub.trim();
+          if (trimmed) {
+            $sub.append($('<option></option>').val(trimmed).text(trimmed));
+          }
+        });
+        $sub.prop('disabled', false);
+      } else {
+        $sub.prop('disabled', true);
+        $sub.val('');
+      }
+    }
+
+    $('.gem-pick-btn').click(function() {
+      if (isStartingSession || currentDateStr !== getHelsinkiTodayStr()) return;
+      setupOpener = this;
+      selectedGemMinutes = parseInt($(this).attr('data-minutes'), 10);
+      const tier = GEM_TIERS[selectedGemMinutes] || GEM_TIERS[25];
+      const formEl = document.getElementById('gemSetupForm');
+      if (formEl && typeof formEl.reset === 'function') { formEl.reset(); }
+      $('#gemDetailsInput').val('');
+      $('#gemSetupStart').prop('disabled', false);
+      populateGemCategorySelect();
+      $('#gemSetupIcon').attr('class', 'gem ' + tier.cls);
+      $('#gemSetupDuration').text(tier.minutes + '-minute focused session');
+      $('#gemSetupModal').modal('show');
+      $('#gemCategorySelect').focus();
+    });
+
+    $('#gemCategorySelect').on('change', updateGemSubcategories);
+
+    function padTwo(val) {
+      return String(val).padStart(2, '0');
+    }
+
+    function formatTimerClock(overtime, seconds) {
+      const mins = Math.floor(seconds / 60);
+      const secs = seconds % 60;
+      return (overtime ? '+' : '') + padTwo(mins) + ':' + padTwo(secs);
+    }
+
+    function openStopConfirm() {
+      $('#stopConfirmOverlay').prop('hidden', false);
+      $('#timerScreen').prop('inert', true);
+      $('#btnKeepGoing').focus();
+    }
+
+    function closeStopConfirm() {
+      $('#stopConfirmOverlay').prop('hidden', true);
+      $('#timerScreen').prop('inert', false);
+      drawTimer();
+      $('#timerFace').focus();
+    }
+
+    function drawTimer() {
+      if (!activeSession) return;
+      const remaining = activeSession.deadlineMs - Date.now();
+      const overtime = remaining <= 0;
+      const seconds = overtime
+        ? Math.floor(-remaining / 1000)
+        : Math.ceil(remaining / 1000);
+      $('#timerClock').text(formatTimerClock(overtime, seconds));
+      $('#timerHint').text(
+        overtime ? 'Goal reached · Tap anywhere to finish' : 'Tap anywhere to stop'
+      );
+      $('#timerFace').attr(
+        'aria-label',
+        overtime ? 'Finish session' : 'Open stop confirmation'
+      );
+      if (overtime && !$('#stopConfirmOverlay').prop('hidden')) {
+        $('#stopConfirmOverlay').prop('hidden', true);
+        $('#timerScreen').prop('inert', false);
+        $('#timerFace').focus();
+      }
+    }
+
+    function enterTimerScreen(session) {
+      if (activeSession && activeSession.tickId) {
+        clearInterval(activeSession.tickId);
+      }
+      activeSession = {
+        recordId: session.recordId,
+        date: session.date,
+        durationMinutes: session.durationMinutes,
+        startMs: session.startMs,
+        deadlineMs: session.deadlineMs,
+        finishing: false,
+        tickId: null
+      };
+      $('#logScreen').prop('inert', true).prop('hidden', true);
+      $('.buttons-group').prop('hidden', true);
+      $('#stopConfirmOverlay').prop('hidden', true);
+      $('#timerScreen').prop('inert', false).prop('hidden', false);
+      drawTimer();
+      activeSession.tickId = setInterval(drawTimer, 200);
+      $('#timerFace').focus();
+    }
+
+    function restoreSavedSession() {
+      const saved = loadSavedSession();
+      if (!saved) return;
+      enterTimerScreen(saved);
+      if (saved.conflict) {
+        showConflictOverlay(saved.conflict);
+      }
+    }
+
+    function exitTimerScreen() {
+      if (activeSession && activeSession.tickId) {
+        clearInterval(activeSession.tickId);
+      }
+      activeSession = null;
+      pendingConflict = null;
+      $('#conflictResolveOverlay').prop('hidden', true);
+      $('#stopConfirmOverlay').prop('hidden', true);
+      $('#timerScreen').prop('inert', false).prop('hidden', true);
+      $('#logScreen').prop('inert', false).prop('hidden', false);
+      $('.buttons-group').prop('hidden', false);
+      syncGemButtonsForDate();
+      loadRecords();
+      if (setupOpener && typeof setupOpener.focus === 'function') {
+        setupOpener.focus();
+      }
+    }
+
+    function showConflictOverlay(conflictData) {
+      activeSession.finishing = true;
+      if (activeSession.tickId) {
+        clearInterval(activeSession.tickId);
+        activeSession.tickId = null;
+      }
+      pendingConflict = conflictData;
+      saveActiveSession(activeSession, pendingConflict);
+      const $list = $('#conflictOverlapList');
+      $list.empty();
+      (conflictData.overlaps || []).forEach(function(ov) {
+        const labelParts = [ov.category, ov.subcategory, ov.detail].filter(Boolean);
+        const existingDesc = labelParts.length ? labelParts.join(' · ') : 'Existing entry';
+        const text = ov.date + ' ' + ov.overlapStart + '–' + ov.overlapEnd +
+          ' overlaps ' + existingDesc + ' (' + ov.starttime + '–' + ov.endtime + ')';
+        $list.append($('<li></li>').text(text));
+      });
+      $('#btnKeepExistingConflict, #btnUseFocusedConflict').prop('disabled', false);
+      $('#stopConfirmOverlay').prop('hidden', true);
+      $('#timerScreen').prop('inert', true);
+      $('#conflictResolveOverlay').prop('hidden', false);
+      $('#btnKeepExistingConflict').focus();
+    }
+
+    function resolveOvernightConflict(owner) {
+      if (!pendingConflict) return;
+      const conflict = pendingConflict;
+      const session = activeSession;
+      $('#btnKeepExistingConflict, #btnUseFocusedConflict').prop('disabled', true);
+      $.ajax({
+        url: SAVE_URL,
+        type: 'POST',
+        data: {
+          action: 'finishFocusedSession',
+          date: session.date,
+          recordId: session.recordId,
+          durationMinutes: session.durationMinutes,
+          earned: conflict.earned ? '1' : '0',
+          conflictOwner: owner,
+          finishDate: conflict.finishDate,
+          finishTime: conflict.finishTime,
+          conflictVersion: conflict.conflictVersion
+        },
+        dataType: 'json',
+        success: function(res) {
+          if (res && res.status === 'ok') {
+            clearSavedSession();
+            exitTimerScreen();
+          } else if (res && res.status === 'conflict' && res.data) {
+            showConflictOverlay(res.data);
+          } else {
+            $('#btnKeepExistingConflict, #btnUseFocusedConflict').prop('disabled', false);
+            alert((res && res.message) || 'Failed to resolve overnight overlap.');
+          }
+        },
+        error: function(err) {
+          console.error('Error resolving overnight conflict:', err);
+          $('#btnKeepExistingConflict, #btnUseFocusedConflict').prop('disabled', false);
+          alert('Failed to resolve overnight overlap. Please try again.');
+        }
+      });
+    }
+
+    function finishActiveSession(earned) {
+      if (!activeSession || activeSession.finishing) return;
+      activeSession.finishing = true;
+      const session = activeSession;
+      $.ajax({
+        url: SAVE_URL,
+        type: 'POST',
+        data: {
+          action: 'finishFocusedSession',
+          date: session.date,
+          recordId: session.recordId,
+          durationMinutes: session.durationMinutes,
+          earned: earned ? '1' : '0'
+        },
+        dataType: 'json',
+        success: function(res) {
+          if (res && res.status === 'ok') {
+            clearSavedSession();
+            exitTimerScreen();
+          } else if (res && res.status === 'conflict' && res.data) {
+            showConflictOverlay(res.data);
+          } else {
+            if (activeSession) { activeSession.finishing = false; }
+            alert((res && res.message) || 'Failed to save focused session.');
+          }
+        },
+        error: function(err) {
+          console.error('Error in finishFocusedSession:', err);
+          if (activeSession) { activeSession.finishing = false; }
+          alert('Failed to save focused session. Please try again.');
+        }
+      });
+    }
+
+    $('#gemSetupForm').on('submit', async function(event) {
+      event.preventDefault();
+      if (isStartingSession || $('#gemSetupStart').prop('disabled')) {
+        return;
+      }
+      isStartingSession = true;
+      $('#gemSetupStart').prop('disabled', true);
+
+      function resetStartState() {
+        isStartingSession = false;
+        $('#gemSetupStart').prop('disabled', false);
+      }
+
+      const categoryVal = ($('#gemCategorySelect').val() || '').trim();
+      if (!categoryVal) {
+        resetStartState();
+        alert('Please choose a category.');
+        return;
+      }
+      const subcategoryVal = ($('#gemSubcategorySelect').val() || '').trim();
+      const detailVal = $('#gemDetailsInput').val() || '';
+      const durationMinutes = selectedGemMinutes;
+      const sessionDate = currentDateStr;
+      if (sessionDate !== getHelsinkiTodayStr()) {
+        resetStartState();
+        syncGemButtonsForDate();
+        alert('Focused sessions can only be started on today\'s date.');
+        return;
+      }
+
+      try {
+        const pending = datePendingSets.get(sessionDate);
+        if (pending && pending.size > 0) {
+          await Promise.all(Array.from(pending));
+        }
+      } catch (err) {
+        console.error('Error waiting for pending edits before start:', err);
+        resetStartState();
+        alert('Failed to start focused session. Please try again.');
+        return;
+      }
+
+      $.ajax({
+        url: SAVE_URL,
+        type: 'POST',
+        data: {
+          action: 'startFocusedSession',
+          date: sessionDate,
+          category: categoryVal,
+          subcategory: subcategoryVal,
+          detail: detailVal,
+          durationMinutes: durationMinutes
+        },
+        dataType: 'json',
+        success: function(res) {
+          if (res && res.status === 'ok' && res.data && res.data.recordId) {
+            const startMs = Date.now();
+            const session = {
+              recordId: res.data.recordId,
+              date: sessionDate,
+              durationMinutes: durationMinutes,
+              startMs: startMs,
+              deadlineMs: startMs + durationMinutes * 60000
+            };
+            saveActiveSession(session);
+            $('#gemSetupModal').modal('hide');
+            resetStartState();
+            enterTimerScreen(session);
+          } else {
+            resetStartState();
+            alert((res && res.message) || 'Failed to start focused session.');
+          }
+        },
+        error: function(err) {
+          console.error('Error in startFocusedSession:', err);
+          resetStartState();
+          alert('Failed to start focused session. Please try again.');
+        }
+      });
+    });
+
+    $('#timerFace').click(function() {
+      if (!activeSession || activeSession.finishing) return;
+      if (Date.now() >= activeSession.deadlineMs) {
+        finishActiveSession(true);
+        return;
+      }
+      openStopConfirm();
+    });
+
+    $('#btnKeepGoing').click(closeStopConfirm);
+
+    $('#btnKeepExistingConflict').click(function() {
+      resolveOvernightConflict('existing');
+    });
+
+    $('#btnUseFocusedConflict').click(function() {
+      resolveOvernightConflict('focused');
+    });
+
+    $('#btnConfirmStop').click(function() {
+      if (!activeSession || activeSession.finishing) return;
+      if (Date.now() >= activeSession.deadlineMs) {
+        drawTimer();
+        return;
+      }
+      finishActiveSession(false);
+    });
+
+    document.addEventListener('visibilitychange', function() {
+      if (activeSession) {
+        drawTimer();
+      }
+    });
+
+    document.addEventListener('keydown', function(event) {
+      if (event.key === 'Escape' && activeSession && !$('#stopConfirmOverlay').prop('hidden')) {
+        closeStopConfirm();
+      }
+    });
+
     $(document).ready(function() {
+      syncGemButtonsForDate();
+      restoreSavedSession();
       loadCategories(function() { loadRecords(); });
     });
   </script>

@@ -1,7 +1,9 @@
 import json
 import sqlite3
 import threading
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -77,6 +79,9 @@ def test_db_initialized_with_expected_schema_and_wal(app, db_path: Path):
             "subcategory",
             "detail",
             "sort_order",
+            "gem",
+            "is_finalized",
+            "is_active",
         ]
 
         cat_cols = [
@@ -493,8 +498,10 @@ def test_legacy_db_without_sort_order_is_upgraded_and_backfilled(tmp_path: Path)
 
     conn = sqlite3.connect(legacy_db)
     try:
-        rows = conn.execute("SELECT id, sort_order FROM records ORDER BY id ASC").fetchall()
-        assert rows == [(1, 1), (2, 2)]
+        rows = conn.execute(
+            "SELECT id, sort_order, gem, is_finalized, is_active FROM records ORDER BY id ASC"
+        ).fetchall()
+        assert rows == [(1, 1, 0, 0, 0), (2, 2, 0, 0, 0)]
     finally:
         conn.close()
 
@@ -570,6 +577,511 @@ def test_insert_record_above_middle_and_first_rows_and_adjust_boundaries(db_path
         )["status"]
         == "error"
     )
+
+
+def test_focused_session_start_finish_overtime_and_new_time_preserves_end(db_path: Path):
+    tz = ZoneInfo("Europe/Helsinki")
+    clock = {"dt": datetime(2026, 12, 3, 10, 0, tzinfo=tz)}
+    fixed_app = create_app(db_path=str(db_path), now_dt_fn=lambda: clock["dt"])
+    fixed_app.config["TESTING"] = True
+    c = fixed_app.test_client()
+
+    post_save(c, action="getRecords", date="2026-12-03")
+    started = post_save(
+        c,
+        action="startFocusedSession",
+        date="2026-12-03",
+        category="Work",
+        subcategory="Coding",
+        detail="Deep work",
+        durationMinutes=25,
+    )
+    assert started["status"] == "ok"
+    session_id = started["data"]["recordId"]
+    assert started["data"]["starttime"] == "10:00"
+
+    # Previous open entry closed at 10:00; active focused row does not span to 23:59
+    rows = post_save(c, action="getRecords", date="2026-12-03")["data"]
+    assert [(r["starttime"], r["endtime"], r["gem"]) for r in rows] == [
+        ("00:00", "10:00", 0),
+        ("10:00", "10:00", 0),
+    ]
+
+    # Finish 3 minutes past the 25-minute goal -> overtime endtime = 10:28, gem = 2 (blue)
+    clock["dt"] = datetime(2026, 12, 3, 10, 28, tzinfo=tz)
+    finished = post_save(
+        c,
+        action="finishFocusedSession",
+        date="2026-12-03",
+        recordId=session_id,
+        durationMinutes=25,
+        earned="1",
+    )
+    assert finished == {
+        "status": "ok",
+        "data": {"recordId": session_id, "endtime": "10:28", "gem": 2},
+    }
+
+    # A later New Time click at 10:35 must preserve the finalized 10:28 end time
+    clock["dt"] = datetime(2026, 12, 3, 10, 35, tzinfo=tz)
+    assert post_save(c, action="newRecord", date="2026-12-03") == {"status": "ok"}
+
+    rows = post_save(c, action="getRecords", date="2026-12-03")["data"]
+    assert [
+        (r["starttime"], r["endtime"], r["category"], r["subcategory"], r["detail"], r["gem"])
+        for r in rows
+    ] == [
+        ("00:00", "10:00", "", "", "", 0),
+        ("10:00", "10:28", "Work", "Coding", "Deep work", 2),
+        ("10:35", "23:59", "", "", "", 0),
+    ]
+
+
+def test_focused_session_early_stop_gem_zero_and_new_time_preserves_end(db_path: Path):
+    tz = ZoneInfo("Europe/Helsinki")
+    clock = {"dt": datetime(2026, 12, 3, 11, 0, tzinfo=tz)}
+    fixed_app = create_app(db_path=str(db_path), now_dt_fn=lambda: clock["dt"])
+    fixed_app.config["TESTING"] = True
+    c = fixed_app.test_client()
+
+    post_save(c, action="getRecords", date="2026-12-03")
+    started = post_save(
+        c,
+        action="startFocusedSession",
+        date="2026-12-03",
+        category="Life",
+        subcategory="Meals",
+        detail="Stopped early",
+        durationMinutes=40,
+    )
+    session_id = started["data"]["recordId"]
+
+    clock["dt"] = datetime(2026, 12, 3, 11, 7, tzinfo=tz)
+    finished = post_save(
+        c,
+        action="finishFocusedSession",
+        date="2026-12-03",
+        recordId=session_id,
+        durationMinutes=40,
+        earned="0",
+    )
+    assert finished == {
+        "status": "ok",
+        "data": {"recordId": session_id, "endtime": "11:07", "gem": 0},
+    }
+
+    # Clicking New Time later must STILL preserve 11:07 even though gem == 0
+    clock["dt"] = datetime(2026, 12, 3, 11, 20, tzinfo=tz)
+    assert post_save(c, action="newRecord", date="2026-12-03") == {"status": "ok"}
+
+    rows = post_save(c, action="getRecords", date="2026-12-03")["data"]
+    assert [(r["starttime"], r["endtime"], r["gem"]) for r in rows] == [
+        ("00:00", "11:00", 0),
+        ("11:00", "11:07", 0),
+        ("11:20", "23:59", 0),
+    ]
+
+
+def test_focused_session_gem_tiers_and_validation(db_path: Path):
+    tz = ZoneInfo("Europe/Helsinki")
+    clock = {"dt": datetime(2026, 12, 3, 9, 0, tzinfo=tz)}
+    fixed_app = create_app(db_path=str(db_path), now_dt_fn=lambda: clock["dt"])
+    fixed_app.config["TESTING"] = True
+    c = fixed_app.test_client()
+
+    # Check gem tier mapping 10 -> 1, 25 -> 2, 40 -> 3
+    for idx, (mins, expected_gem) in enumerate([(10, 1), (25, 2), (40, 3)]):
+        clock["dt"] = datetime(2026, 12, 3, 9 + idx, 0, tzinfo=tz)
+        s = post_save(
+            c,
+            action="startFocusedSession",
+            date="2026-12-03",
+            category="Work",
+            subcategory="",
+            detail="",
+            durationMinutes=mins,
+        )
+        assert s["status"] == "ok"
+        clock["dt"] = datetime(2026, 12, 3, 9 + idx, 45, tzinfo=tz)
+        f = post_save(
+            c,
+            action="finishFocusedSession",
+            date="2026-12-03",
+            recordId=s["data"]["recordId"],
+            durationMinutes=mins,
+            earned="1",
+        )
+        assert f["data"]["gem"] == expected_gem
+
+    assert (
+        post_save(
+            c,
+            action="startFocusedSession",
+            date="2026-12-03",
+            category="Work",
+            durationMinutes=15,
+        )["status"]
+        == "error"
+    )
+    assert (
+        post_save(
+            c,
+            action="startFocusedSession",
+            date="2026-12-03",
+            category="",
+            durationMinutes=10,
+        )["status"]
+        == "error"
+    )
+    assert (
+        post_save(
+            c,
+            action="finishFocusedSession",
+            date="2026-12-03",
+            recordId=999999,
+            durationMinutes=10,
+            earned="1",
+        )["status"]
+        == "error"
+    )
+
+
+def test_unfinished_focused_session_excluded_from_summary(db_path: Path):
+    tz = ZoneInfo("Europe/Helsinki")
+    clock = {"dt": datetime(2026, 12, 3, 10, 0, tzinfo=tz)}
+    fixed_app = create_app(db_path=str(db_path), now_dt_fn=lambda: clock["dt"])
+    fixed_app.config["TESTING"] = True
+    c = fixed_app.test_client()
+    seed_categories(c)
+
+    post_save(c, action="getRecords", date="2026-12-03")
+    started = post_save(
+        c,
+        action="startFocusedSession",
+        date="2026-12-03",
+        category="Work",
+        subcategory="Coding",
+        detail="In progress",
+        durationMinutes=25,
+    )
+    session_id = started["data"]["recordId"]
+
+    # Unfinished focused session must not count as work through 23:59 in summary
+    summary = post_load(
+        c, action="getSummary", startDate="2026-12-03", endDate="2026-12-03"
+    )["data"]
+    totals = dict(zip(summary["categoryLabels"], summary["categoryHours"]))
+    assert totals["Work"] == 0.0
+
+    # Once finalized at 10:25, summary reflects the 25-minute session (0.42h)
+    clock["dt"] = datetime(2026, 12, 3, 10, 25, tzinfo=tz)
+    assert (
+        post_save(
+            c,
+            action="finishFocusedSession",
+            date="2026-12-03",
+            recordId=session_id,
+            durationMinutes=25,
+            earned="1",
+        )["status"]
+        == "ok"
+    )
+    summary_after = post_load(
+        c, action="getSummary", startDate="2026-12-03", endDate="2026-12-03"
+    )["data"]
+    totals_after = dict(
+        zip(summary_after["categoryLabels"], summary_after["categoryHours"])
+    )
+    assert totals_after["Work"] == 0.42
+
+
+def test_focused_session_overnight_split_earned_and_early_stop(db_path: Path):
+    tz = ZoneInfo("Europe/Helsinki")
+    clock = {"dt": datetime(2026, 12, 3, 23, 55, tzinfo=tz)}
+    fixed_app = create_app(db_path=str(db_path), now_dt_fn=lambda: clock["dt"])
+    fixed_app.config["TESTING"] = True
+    c = fixed_app.test_client()
+    seed_categories(c)
+
+    # 10m session started at 23:55 on 2026-12-03
+    post_save(c, action="getRecords", date="2026-12-03")
+    started = post_save(
+        c,
+        action="startFocusedSession",
+        date="2026-12-03",
+        category="Work",
+        subcategory="Coding",
+        detail="Midnight focus",
+        durationMinutes=10,
+    )
+    session_id = started["data"]["recordId"]
+
+    # Finished at 00:10 on 2026-12-04 -> 15m total (5m on 12-03, 10m on 12-04), gem=1 once on starting row
+    clock["dt"] = datetime(2026, 12, 4, 0, 10, tzinfo=tz)
+    finished = post_save(
+        c,
+        action="finishFocusedSession",
+        date="2026-12-03",
+        recordId=session_id,
+        durationMinutes=10,
+        earned="1",
+    )
+    assert finished["status"] == "ok"
+
+    day1_rows = post_save(c, action="getRecords", date="2026-12-03")["data"]
+    assert [(r["starttime"], r["endtime"], r["gem"]) for r in day1_rows] == [
+        ("00:00", "23:55", 0),
+        ("23:55", "24:00", 1),
+    ]
+
+    day2_rows = post_save(c, action="getRecords", date="2026-12-04")["data"]
+    assert [
+        (r["starttime"], r["endtime"], r["category"], r["subcategory"], r["detail"], r["gem"])
+        for r in day2_rows
+    ] == [
+        ("00:00", "00:10", "Work", "Coding", "Midnight focus", 0),
+    ]
+
+    # Verify exact summary minutes: 5m (0.08h) day 1, 10m (0.17h) day 2, 15m (0.25h) combined
+    s_day1 = post_load(c, action="getSummary", startDate="2026-12-03", endDate="2026-12-03")["data"]
+    s_day2 = post_load(c, action="getSummary", startDate="2026-12-04", endDate="2026-12-04")["data"]
+    s_both = post_load(c, action="getSummary", startDate="2026-12-03", endDate="2026-12-04")["data"]
+    assert dict(zip(s_day1["categoryLabels"], s_day1["categoryHours"]))["Work"] == 0.08
+    assert dict(zip(s_day2["categoryLabels"], s_day2["categoryHours"]))["Work"] == 0.17
+    assert dict(zip(s_both["categoryLabels"], s_both["categoryHours"]))["Work"] == 0.25
+
+    # Clicking New Time on 2026-12-04 at 00:20 must preserve the continuation end time 00:10
+    clock["dt"] = datetime(2026, 12, 4, 0, 20, tzinfo=tz)
+    assert post_save(c, action="newRecord", date="2026-12-04") == {"status": "ok"}
+    day2_after = post_save(c, action="getRecords", date="2026-12-04")["data"]
+    assert [(r["starttime"], r["endtime"], r["gem"]) for r in day2_after] == [
+        ("00:00", "00:10", 0),
+        ("00:20", "23:59", 0),
+    ]
+
+    # Early stop crossing midnight (23:50 -> 00:05) preserves full 15m duration with gem=0 on both rows
+    clock["dt"] = datetime(2026, 12, 5, 23, 50, tzinfo=tz)
+    post_save(c, action="getRecords", date="2026-12-05")
+    early_start = post_save(
+        c,
+        action="startFocusedSession",
+        date="2026-12-05",
+        category="Life",
+        subcategory="Meals",
+        detail="Early overnight stop",
+        durationMinutes=40,
+    )
+    clock["dt"] = datetime(2026, 12, 6, 0, 5, tzinfo=tz)
+    assert (
+        post_save(
+            c,
+            action="finishFocusedSession",
+            date="2026-12-05",
+            recordId=early_start["data"]["recordId"],
+            durationMinutes=40,
+            earned="0",
+        )["status"]
+        == "ok"
+    )
+    d5 = post_save(c, action="getRecords", date="2026-12-05")["data"]
+    d6 = post_save(c, action="getRecords", date="2026-12-06")["data"]
+    assert d5[-1]["starttime"] == "23:50" and d5[-1]["endtime"] == "24:00" and d5[-1]["gem"] == 0
+    assert d6[0]["starttime"] == "00:00" and d6[0]["endtime"] == "00:05" and d6[0]["gem"] == 0
+
+    s_early = post_load(c, action="getSummary", startDate="2026-12-05", endDate="2026-12-06")["data"]
+    assert dict(zip(s_early["categoryLabels"], s_early["categoryHours"]))["Life"] == 0.25
+
+
+def test_start_focused_session_rejects_non_today_date_while_new_time_allowed(db_path: Path):
+    tz = ZoneInfo("Europe/Helsinki")
+    clock = {"dt": datetime(2026, 12, 3, 14, 0, tzinfo=tz)}
+    fixed_app = create_app(db_path=str(db_path), now_dt_fn=lambda: clock["dt"])
+    fixed_app.config["TESTING"] = True
+    c = fixed_app.test_client()
+
+    post_save(c, action="getRecords", date="2026-12-02")
+    # Past date rejected for startFocusedSession
+    past_err = post_save(
+        c,
+        action="startFocusedSession",
+        date="2026-12-02",
+        category="Work",
+        subcategory="Coding",
+        detail="Past",
+        durationMinutes=10,
+    )
+    assert past_err["status"] == "error"
+    assert len(post_save(c, action="getRecords", date="2026-12-02")["data"]) == 1
+
+    # Future date rejected for startFocusedSession
+    future_err = post_save(
+        c,
+        action="startFocusedSession",
+        date="2026-12-04",
+        category="Work",
+        durationMinutes=10,
+    )
+    assert future_err["status"] == "error"
+
+    # Regular New Time on past date still works
+    assert post_save(c, action="newRecord", date="2026-12-02") == {"status": "ok"}
+    assert len(post_save(c, action="getRecords", date="2026-12-02")["data"]) == 2
+
+
+def test_focused_session_overnight_conflict_detection_and_both_resolutions(db_path: Path):
+    tz = ZoneInfo("Europe/Helsinki")
+    clock = {"dt": datetime(2026, 12, 3, 23, 55, tzinfo=tz)}
+    fixed_app = create_app(db_path=str(db_path), now_dt_fn=lambda: clock["dt"])
+    fixed_app.config["TESTING"] = True
+    c = fixed_app.test_client()
+    seed_categories(c)
+
+    # Seed existing next-day entry 00:00-01:00 on 2026-12-04
+    day2_init = post_save(c, action="getRecords", date="2026-12-04")["data"][0]
+    post_save(
+        c, action="updateField", date="2026-12-04", recordId=day2_init["id"], field="endtime", value="01:00"
+    )
+    post_save(
+        c, action="updateCategory", date="2026-12-04", recordId=day2_init["id"], category="Life", subcategory="Sleep"
+    )
+
+    # Start 10m focused session at 23:55 on 2026-12-03
+    post_save(c, action="getRecords", date="2026-12-03")
+    started = post_save(
+        c,
+        action="startFocusedSession",
+        date="2026-12-03",
+        category="Work",
+        subcategory="Coding",
+        detail="Overnight",
+        durationMinutes=10,
+    )
+    session_id = started["data"]["recordId"]
+
+    # Finish at 00:10 on 2026-12-04 -> returns conflict without mutating DB
+    clock["dt"] = datetime(2026, 12, 4, 0, 10, tzinfo=tz)
+    conflict = post_save(
+        c,
+        action="finishFocusedSession",
+        date="2026-12-03",
+        recordId=session_id,
+        durationMinutes=10,
+        earned="1",
+    )
+    assert conflict["status"] == "conflict"
+    assert conflict["data"]["finishDate"] == "2026-12-04"
+    assert conflict["data"]["finishTime"] == "00:10"
+    assert len(conflict["data"]["overlaps"]) == 1
+    assert conflict["data"]["overlaps"][0]["overlapStart"] == "00:00"
+    assert conflict["data"]["overlaps"][0]["overlapEnd"] == "00:10"
+
+    # A row added while the prompt is open needs its own confirmation.
+    assert post_save(
+        c, action="insertRecordAbove", date="2026-12-04", recordId=day2_init["id"]
+    ) == {"status": "ok"}
+    next_day = post_save(c, action="getRecords", date="2026-12-04")["data"]
+    added_id = next_day[0]["id"]
+    assert post_save(
+        c, action="updateField", date="2026-12-04", recordId=added_id,
+        field="endtime", value="00:05",
+    ) == {"status": "ok"}
+    next_day = post_save(c, action="getRecords", date="2026-12-04")["data"]
+
+    # Resolve 4 minutes later as "focused" -> must keep original finishTime 00:10
+    clock["dt"] = datetime(2026, 12, 4, 0, 14, tzinfo=tz)
+    resolution = {
+        "action": "finishFocusedSession",
+        "date": "2026-12-03",
+        "recordId": session_id,
+        "durationMinutes": 10,
+        "earned": "1",
+        "conflictOwner": "focused",
+        "finishDate": "2026-12-04",
+        "finishTime": "00:10",
+    }
+    updated = post_save(c, **resolution, conflictVersion=conflict["data"]["conflictVersion"])
+    assert updated["status"] == "conflict"
+    assert updated["data"]["finishTime"] == "00:10"
+    assert {row["id"] for row in updated["data"]["overlaps"]} == {day2_init["id"], added_id}
+    assert post_save(c, action="getRecords", date="2026-12-04")["data"] == next_day
+    assert post_save(c, action="getRecords", date="2026-12-03")["data"][-1]["endtime"] == "23:55"
+
+    resolved = post_save(
+        c,
+        **resolution,
+        conflictVersion=updated["data"]["conflictVersion"],
+    )
+    assert resolved["status"] == "ok"
+
+    d3 = post_save(c, action="getRecords", date="2026-12-03")["data"]
+    d4 = post_save(c, action="getRecords", date="2026-12-04")["data"]
+    assert d3[-1]["endtime"] == "24:00" and d3[-1]["gem"] == 1
+    assert [(r["starttime"], r["endtime"], r["category"], r["gem"]) for r in d4] == [
+        ("00:00", "00:10", "Work", 0),
+        ("00:10", "01:00", "Life", 0),
+    ]
+    summary = post_load(c, action="getSummary", startDate="2026-12-03", endDate="2026-12-04")["data"]
+    totals = dict(zip(summary["categoryLabels"], summary["categoryHours"]))
+    assert totals["Work"] == 0.25  # 5m + 10m = 15m
+    assert totals["Life"] == 0.83  # 50m preserved outside overlap
+
+    # Partial overlap resolved as "existing": 00:05-01:00 existing vs 00:00-00:10 focused
+    clock["dt"] = datetime(2026, 12, 5, 23, 55, tzinfo=tz)
+    d6_init = post_save(c, action="getRecords", date="2026-12-06")["data"][0]
+    post_save(c, action="updateField", date="2026-12-06", recordId=d6_init["id"], field="endtime", value="01:00")
+    post_save(c, action="updateField", date="2026-12-06", recordId=d6_init["id"], field="starttime", value="00:05")
+    post_save(c, action="updateCategory", date="2026-12-06", recordId=d6_init["id"], category="Life", subcategory="Sleep")
+
+    post_save(c, action="getRecords", date="2026-12-05")
+    s2 = post_save(
+        c,
+        action="startFocusedSession",
+        date="2026-12-05",
+        category="Work",
+        subcategory="Coding",
+        detail="Partial overlap",
+        durationMinutes=10,
+    )["data"]["recordId"]
+
+    clock["dt"] = datetime(2026, 12, 6, 0, 10, tzinfo=tz)
+    c2 = post_save(
+        c,
+        action="finishFocusedSession",
+        date="2026-12-05",
+        recordId=s2,
+        durationMinutes=10,
+        earned="1",
+    )
+    assert c2["status"] == "conflict"
+    assert c2["data"]["overlaps"][0]["overlapStart"] == "00:05"
+    assert c2["data"]["overlaps"][0]["overlapEnd"] == "00:10"
+
+    clock["dt"] = datetime(2026, 12, 6, 0, 15, tzinfo=tz)
+    r2 = post_save(
+        c,
+        action="finishFocusedSession",
+        date="2026-12-05",
+        recordId=s2,
+        durationMinutes=10,
+        earned="1",
+        conflictOwner="existing",
+        finishDate="2026-12-06",
+        finishTime="00:10",
+        conflictVersion=c2["data"]["conflictVersion"],
+    )
+    assert r2["status"] == "ok"
+
+    d5 = post_save(c, action="getRecords", date="2026-12-05")["data"]
+    d6 = post_save(c, action="getRecords", date="2026-12-06")["data"]
+    assert d5[-1]["endtime"] == "24:00" and d5[-1]["gem"] == 1
+    assert [(r["starttime"], r["endtime"], r["category"], r["gem"]) for r in d6] == [
+        ("00:00", "00:05", "Work", 0),
+        ("00:05", "01:00", "Life", 0),
+    ]
+    s_part = post_load(c, action="getSummary", startDate="2026-12-05", endDate="2026-12-06")["data"]
+    t_part = dict(zip(s_part["categoryLabels"], s_part["categoryHours"]))
+    assert t_part["Work"] == 0.17  # 5m + 5m = 10m
+    assert t_part["Life"] == 0.92  # 55m preserved
 
 
 def test_delete_record_by_id_and_recreates_default_when_last_deleted(db_path: Path):
